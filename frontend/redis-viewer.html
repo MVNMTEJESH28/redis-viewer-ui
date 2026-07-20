@@ -772,6 +772,7 @@
       </div>
       <div class="content-actions">
         <button class="btn" onclick="downloadKeyData()" id="downloadBtn">💾 Download All</button>
+        <button class="btn" onclick="downloadSelectedKeyData()" id="downloadSelectedBtn" disabled>💾 Download Key</button>
         <button class="btn" onclick="openEditModal()" id="editBtn" style="display: none;">✏️ Edit</button>
         <button class="btn" onclick="refreshCurrentKey()" id="refreshBtn" style="display: none;">🔄 Refresh</button>
         <button class="btn btn-danger" onclick="deleteCurrentKey()" id="deleteBtn" style="display: none;">🗑️ Delete</button>
@@ -1046,11 +1047,9 @@
       });
       
       document.getElementById('currentKey').innerHTML = `<span>${key}</span>`;
+      document.getElementById('editBtn').style.display = 'none';
       
-      // Show Edit button only for provdata keys
-      const isProvdata = key.toLowerCase().includes('provdata');
-      document.getElementById('editBtn').style.display = isProvdata ? 'block' : 'none';
-      
+      document.getElementById('downloadSelectedBtn').disabled = false;
       document.getElementById('refreshBtn').style.display = 'block';
       document.getElementById('deleteBtn').style.display = 'block';
 
@@ -1077,10 +1076,13 @@
         if (!response.ok) throw new Error('Failed to fetch key data');
         
         const data = await response.json();
+        const editableTypes = ['string', 'hash', 'list', 'set', 'zset'];
         currentKeyData = data; // Store for download
+        document.getElementById('editBtn').style.display = editableTypes.includes(data.type) ? 'block' : 'none';
         renderKeyData(data);
       } catch (error) {
         console.error('Error loading key data:', error);
+        document.getElementById('editBtn').style.display = 'none';
         contentBody.innerHTML = `<div class="empty-state"><div class="empty-icon">❌</div><h3>Error loading data</h3><p>${error.message}</p></div>`;
       }
     }
@@ -1170,6 +1172,18 @@
       }
     }
 
+    function parseEditorValue(value) {
+      try {
+        if (value.trim().startsWith('{') || value.trim().startsWith('[')) {
+          return JSON.parse(value);
+        }
+      } catch {
+        // Keep raw string if JSON parsing fails
+      }
+
+      return value;
+    }
+
     function escapeHtml(text) {
       const div = document.createElement('div');
       div.textContent = text;
@@ -1253,6 +1267,50 @@
       }
     }
 
+    function downloadSelectedKeyData() {
+      try {
+        if (!currentSelectedKey || !currentKeyData) {
+          alert('Select a key first');
+          return;
+        }
+
+        const exportData = {
+          metadata: {
+            exportedAt: new Date().toISOString(),
+            exportedBy: 'Redis Viewer UI',
+            totalKeys: 1,
+            successfulKeys: 1,
+            failedKeys: 0,
+            selectedKey: currentSelectedKey,
+            prefix: keyPrefix
+          },
+          keys: {
+            [currentSelectedKey]: {
+              type: currentKeyData.type,
+              ttl: currentKeyData.ttl,
+              value: currentKeyData.value
+            }
+          }
+        };
+
+        const jsonString = JSON.stringify(exportData, null, 2);
+        const blob = new Blob([jsonString], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        const safeKey = currentSelectedKey.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+        a.href = url;
+        a.download = `${safeKey}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      } catch (error) {
+        console.error('Error exporting selected key:', error);
+        alert('❌ Error exporting selected key: ' + error.message);
+      }
+    }
+
     function refreshCurrentKey() {
       if (currentSelectedKey) {
         selectKey(currentSelectedKey);
@@ -1289,6 +1347,7 @@
         currentKeyData = null;
         document.getElementById('contentBody').innerHTML = '<div class="empty-state"><div class="empty-icon">✅</div><h3>Key Deleted</h3><p>Select another key from the sidebar</p></div>';
         document.getElementById('currentKey').innerHTML = '<span>No key selected</span>';
+        document.getElementById('downloadSelectedBtn').disabled = true;
         document.getElementById('editBtn').style.display = 'none';
         document.getElementById('refreshBtn').style.display = 'none';
         document.getElementById('deleteBtn').style.display = 'none';
@@ -1305,7 +1364,10 @@
       
       const modal = document.getElementById('editModal');
       const formContainer = document.getElementById('editFormContainer');
+      const modalTitle = document.getElementById('editModalTitle');
       
+      modalTitle.textContent = `✏️ Edit ${currentKeyData.type.toUpperCase()} Key`;
+
       let formHtml = '<div class="edit-form">';
       
       if (currentKeyData.type === 'hash') {
@@ -1328,8 +1390,30 @@
             <textarea class="form-textarea" id="stringValue" rows="10">${escapeHtml(displayValue)}</textarea>
           </div>
         `;
+      } else if (currentKeyData.type === 'list' || currentKeyData.type === 'set') {
+        currentKeyData.value.forEach((item, index) => {
+          const displayValue = typeof item === 'object' ? JSON.stringify(item, null, 2) : item;
+          formHtml += `
+            <div class="form-group">
+              <label class="form-label">${currentKeyData.type === 'list' ? `Item ${index}` : `Member ${index}`}</label>
+              <textarea class="form-textarea" data-item-index="${index}" rows="3">${escapeHtml(displayValue)}</textarea>
+            </div>
+          `;
+        });
+      } else if (currentKeyData.type === 'zset') {
+        currentKeyData.value.forEach((item, index) => {
+          const displayMember = typeof item.member === 'object' ? JSON.stringify(item.member, null, 2) : item.member;
+          formHtml += `
+            <div class="form-group">
+              <label class="form-label">Member ${index}</label>
+              <textarea class="form-textarea" data-zset-member="${index}" rows="3">${escapeHtml(displayMember)}</textarea>
+              <label class="form-label" style="margin-top: 8px;">Score ${index}</label>
+              <input class="form-input" data-zset-score="${index}" type="number" step="any" value="${escapeHtml(String(item.score))}">
+            </div>
+          `;
+        });
       } else {
-        formHtml += `<p style="color: #858585;">Editing not supported for ${currentKeyData.type} type. Only hash and string types can be edited.</p>`;
+        formHtml += `<p style="color: #858585;">Editing not supported for ${currentKeyData.type} type.</p>`;
       }
       
       formHtml += '</div>';
@@ -1358,34 +1442,35 @@
           
           textareas.forEach(textarea => {
             const field = textarea.getAttribute('data-field');
-            let value = textarea.value;
-            
-            // Try to parse as JSON if it looks like JSON
-            try {
-              if (value.trim().startsWith('{') || value.trim().startsWith('[')) {
-                value = JSON.parse(value);
-              }
-            } catch (e) {
-              // Keep as string if not valid JSON
-            }
-            
-            fields[field] = value;
+            fields[field] = parseEditorValue(textarea.value);
           });
           
           updatePayload.value = fields;
         } else if (currentKeyData.type === 'string') {
-          let value = document.getElementById('stringValue').value;
-          
-          // Try to parse as JSON if it looks like JSON
-          try {
-            if (value.trim().startsWith('{') || value.trim().startsWith('[')) {
-              value = JSON.parse(value);
-            }
-          } catch (e) {
-            // Keep as string if not valid JSON
-          }
-          
-          updatePayload.value = value;
+          updatePayload.value = parseEditorValue(document.getElementById('stringValue').value);
+        } else if (currentKeyData.type === 'list' || currentKeyData.type === 'set') {
+          const items = [];
+          const textareas = document.querySelectorAll('#editFormContainer textarea[data-item-index]');
+
+          textareas.forEach((textarea) => {
+            items.push(parseEditorValue(textarea.value));
+          });
+
+          updatePayload.value = items;
+        } else if (currentKeyData.type === 'zset') {
+          const members = [];
+          const memberInputs = document.querySelectorAll('#editFormContainer textarea[data-zset-member]');
+
+          memberInputs.forEach((textarea) => {
+            const index = textarea.getAttribute('data-zset-member');
+            const scoreInput = document.querySelector(`#editFormContainer input[data-zset-score="${index}"]`);
+            members.push({
+              member: parseEditorValue(textarea.value),
+              score: Number(scoreInput.value)
+            });
+          });
+
+          updatePayload.value = members;
         } else {
           alert('Cannot edit this data type');
           return;
@@ -1395,10 +1480,18 @@
         const response = await fetch(`${BASE_PATH}/api/debug/redis/key/${encodeURIComponent(currentSelectedKey)}`, {
           method: 'PUT',
           headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            'x-debug-key': apiKey
           },
           body: JSON.stringify(updatePayload)
         });
+
+        if (response.status === 401 || response.status === 403) {
+          apiKey = null;
+          sessionStorage.removeItem('debugApiKey');
+          showAuthModal();
+          throw new Error('Invalid API key or edit not allowed');
+        }
         
         if (!response.ok) {
           const error = await response.json();
@@ -1408,7 +1501,7 @@
         const result = await response.json();
         
         if (result.success) {
-          alert('✅ Provdata updated successfully!');
+          alert('✅ Key updated successfully!');
           closeEditModal();
           // Refresh the key data to show updated values
           await selectKey(currentSelectedKey);
@@ -1433,12 +1526,12 @@
   <div class="modal-overlay" id="editModal">
     <div class="modal">
       <div class="modal-header">
-        <h2>✏️ Edit Provdata Key</h2>
+        <h2 id="editModalTitle">✏️ Edit Key</h2>
         <button class="modal-close" onclick="closeEditModal()">×</button>
       </div>
       <div class="modal-body">
         <div class="edit-warning">
-          <strong>⚠️ Warning:</strong> You are editing provdata for testing purposes. Changes will affect the current environment.
+          <strong>⚠️ Warning:</strong> You are editing live Redis data. Saved changes are written back to Redis immediately.
         </div>
         <div id="editFormContainer"></div>
       </div>

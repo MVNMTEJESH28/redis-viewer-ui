@@ -261,21 +261,13 @@ function registerDebugRoutes(app, basePath = '') {
 
   /**
    * PUT /api/debug/redis/key/:key
-   * Edit a Redis key (only provdata keys allowed for safety)
+   * Edit a Redis key
    */
-  app.put(`${basePath}/api/debug/redis/key/:key`, async (req, res) => {
+  app.put(`${basePath}/api/debug/redis/key/:key`, auth, async (req, res) => {
     try {
       const client = redis.getRedisClient();
       const { type, value } = req.body;
       const redisKey = decodeURIComponent(req.params.key);
-
-      // Safety check - only allow editing provdata keys
-      if (!redisKey.toLowerCase().includes('provdata')) {
-        return res.status(403).json({
-          success: false,
-          error: 'Only provdata keys can be edited for testing purposes'
-        });
-      }
 
       console.log(`[API] Updating key: ${redisKey}`);
 
@@ -292,10 +284,31 @@ function registerDebugRoutes(app, basePath = '') {
           fields[field] = typeof val === 'object' ? JSON.stringify(val) : val;
         }
         await client.hset(redisKey, fields);
+      } else if (type === 'list') {
+        await client.del(redisKey);
+        if (Array.isArray(value) && value.length > 0) {
+          const items = value.map((item) => (typeof item === 'object' ? JSON.stringify(item) : item));
+          await client.rpush(redisKey, ...items);
+        }
+      } else if (type === 'set') {
+        await client.del(redisKey);
+        if (Array.isArray(value) && value.length > 0) {
+          const members = value.map((item) => (typeof item === 'object' ? JSON.stringify(item) : item));
+          await client.sadd(redisKey, ...members);
+        }
+      } else if (type === 'zset') {
+        await client.del(redisKey);
+        if (Array.isArray(value) && value.length > 0) {
+          const args = [];
+          for (const item of value) {
+            args.push(item.score, typeof item.member === 'object' ? JSON.stringify(item.member) : item.member);
+          }
+          await client.zadd(redisKey, ...args);
+        }
       } else {
         return res.status(400).json({
           success: false,
-          error: `Editing not supported for type: ${type}. Only hash and string types can be edited.`
+          error: `Editing not supported for type: ${type}. Only string, hash, list, set, and zset types can be edited.`
         });
       }
 
