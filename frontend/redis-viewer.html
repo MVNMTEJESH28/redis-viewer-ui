@@ -1,0 +1,1452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Redis Data Viewer 🔴 - messaging-lite</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+      background: #1e1e1e;
+      color: #d4d4d4;
+      height: 100vh;
+      display: flex;
+      overflow: hidden;
+    }
+
+    .sidebar {
+      width: 350px;
+      background: #252526;
+      border-right: 1px solid #3e3e42;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .sidebar-header {
+      padding: 20px;
+      background: #2d2d30;
+      border-bottom: 1px solid #3e3e42;
+      max-height: none;
+      overflow: visible;
+    }
+
+    .sidebar-header h1 {
+      font-size: 18px;
+      color: #fff;
+      margin-bottom: 10px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .redis-icon {
+      color: #dc382d;
+      font-size: 24px;
+    }
+
+    .search-box {
+      display: flex;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .search-box input {
+      flex: 1;
+      padding: 8px 12px;
+      background: #3c3c3c;
+      border: 1px solid #3e3e42;
+      border-radius: 4px;
+      color: #d4d4d4;
+      font-size: 13px;
+    }
+
+    .search-box input:focus {
+      outline: none;
+      border-color: #007acc;
+    }
+
+    .btn {
+      padding: 8px 16px;
+      background: #0e639c;
+      border: none;
+      border-radius: 4px;
+      color: white;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    .btn:hover {
+      background: #1177bb;
+    }
+
+    .btn-danger {
+      background: #dc382d;
+    }
+
+    .btn-danger:hover {
+      background: #e74c3c;
+    }
+
+    .stats {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+      margin-top: 10px;
+    }
+
+    .stat {
+      background: #3c3c3c;
+      padding: 10px;
+      border-radius: 4px;
+      text-align: center;
+    }
+
+    .stat-label {
+      font-size: 11px;
+      color: #858585;
+      text-transform: uppercase;
+      margin-bottom: 4px;
+    }
+
+    .stat-value {
+      font-size: 20px;
+      color: #4ec9b0;
+      font-weight: 600;
+    }
+
+    .key-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+    }
+
+    .key-group {
+      margin-bottom: 20px;
+    }
+
+    .key-group-header {
+      padding: 8px 10px;
+      background: #2d2d30;
+      border-radius: 4px;
+      cursor: pointer;
+      user-select: none;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 5px;
+    }
+
+    .key-group-header:hover {
+      background: #37373d;
+    }
+
+    .key-group-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: #4ec9b0;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .key-group-count {
+      font-size: 11px;
+      color: #858585;
+      background: #3c3c3c;
+      padding: 2px 8px;
+      border-radius: 10px;
+    }
+
+    .key-item {
+      padding: 8px 10px;
+      margin: 2px 0;
+      margin-left: 20px;
+      background: #2d2d30;
+      border-left: 3px solid transparent;
+      cursor: pointer;
+      font-size: 12px;
+      border-radius: 2px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .key-item:hover {
+      background: #37373d;
+      border-left-color: #007acc;
+    }
+
+    .key-item.active {
+      background: #37373d;
+      border-left-color: #007acc;
+    }
+
+    .key-name {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: 'Courier New', monospace;
+    }
+
+    .key-type {
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 3px;
+      text-transform: uppercase;
+      font-weight: 600;
+      margin-left: 8px;
+    }
+
+    .type-hash {
+      background: #264f78;
+      color: #4fc1ff;
+    }
+
+    .type-string {
+      background: #1e4d2b;
+      color: #4ec9b0;
+    }
+
+    .type-list {
+      background: #5a1e1e;
+      color: #f48771;
+    }
+
+    .type-zset {
+      background: #4d3319;
+      color: #ce9178;
+    }
+
+    .type-set {
+      background: #3e2e4d;
+      color: #c586c0;
+    }
+
+    .content {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      overflow: hidden;
+    }
+
+    .content-header {
+      padding: 20px;
+      background: #2d2d30;
+      border-bottom: 1px solid #3e3e42;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .key-path {
+      font-family: 'Courier New', monospace;
+      font-size: 14px;
+      color: #4ec9b0;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .content-actions {
+      display: flex;
+      gap: 10px;
+    }
+
+    .content-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 60px 20px;
+      color: #858585;
+    }
+
+    .empty-icon {
+      font-size: 64px;
+      margin-bottom: 20px;
+      opacity: 0.3;
+    }
+
+    .data-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    .data-table th {
+      background: #2d2d30;
+      padding: 10px;
+      text-align: left;
+      font-weight: 600;
+      border-bottom: 2px solid #3e3e42;
+      color: #858585;
+      text-transform: uppercase;
+      font-size: 11px;
+    }
+
+    .data-table td {
+      padding: 10px;
+      border-bottom: 1px solid #3e3e42;
+      font-family: 'Courier New', monospace;
+      vertical-align: top;
+    }
+
+    .data-table tr:hover {
+      background: #2d2d30;
+    }
+
+    .field-name {
+      color: #9cdcfe;
+      font-weight: 600;
+    }
+
+    .field-value {
+      color: #ce9178;
+      word-break: break-all;
+    }
+
+    .json-viewer {
+      background: #1e1e1e;
+      padding: 15px;
+      border-radius: 4px;
+      border: 1px solid #3e3e42;
+      overflow-x: auto;
+    }
+
+    .json-viewer pre {
+      color: #d4d4d4;
+      font-family: 'Courier New', monospace;
+      font-size: 12px;
+      line-height: 1.6;
+      white-space: pre-wrap;
+      word-wrap: break-word;
+    }
+
+    .list-item {
+      background: #2d2d30;
+      padding: 12px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      border-left: 3px solid #007acc;
+      display: flex;
+      gap: 15px;
+    }
+
+    .list-index {
+      color: #858585;
+      font-weight: 600;
+      min-width: 40px;
+      font-family: 'Courier New', monospace;
+    }
+
+    .list-value {
+      flex: 1;
+      color: #ce9178;
+      font-family: 'Courier New', monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .zset-item {
+      background: #2d2d30;
+      padding: 12px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+      display: grid;
+      grid-template-columns: 60px 100px 1fr;
+      gap: 15px;
+      align-items: center;
+    }
+
+    .zset-rank {
+      color: #858585;
+      font-weight: 600;
+      font-family: 'Courier New', monospace;
+    }
+
+    .zset-score {
+      color: #b5cea8;
+      font-weight: 600;
+      font-family: 'Courier New', monospace;
+    }
+
+    .zset-member {
+      color: #ce9178;
+      font-family: 'Courier New', monospace;
+      font-size: 12px;
+      word-break: break-all;
+    }
+
+    .loading {
+      text-align: center;
+      padding: 40px;
+      color: #858585;
+    }
+
+    .loading-spinner {
+      border: 3px solid #3e3e42;
+      border-top: 3px solid #007acc;
+      border-radius: 50%;
+      width: 40px;
+      height: 40px;
+      animation: spin 1s linear infinite;
+      margin: 0 auto 15px;
+    }
+
+    @keyframes spin {
+      0% { transform: rotate(0deg); }
+      100% { transform: rotate(360deg); }
+    }
+
+    .ttl-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: #3c3c3c;
+      padding: 4px 10px;
+      border-radius: 12px;
+      font-size: 11px;
+      color: #858585;
+    }
+
+    .ttl-badge.no-expiry {
+      color: #4ec9b0;
+    }
+
+    .collapse-icon {
+      transition: transform 0.2s;
+    }
+
+    .collapse-icon.collapsed {
+      transform: rotate(-90deg);
+    }
+
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 10px;
+    }
+
+    ::-webkit-scrollbar-track {
+      background: #1e1e1e;
+    }
+
+    ::-webkit-scrollbar-thumb {
+      background: #424242;
+      border-radius: 5px;
+    }
+
+    ::-webkit-scrollbar-thumb:hover {
+      background: #4e4e4e;
+    }
+
+    .copy-btn {
+      padding: 4px 8px;
+      background: #3c3c3c;
+      border: 1px solid #3e3e42;
+      border-radius: 3px;
+      color: #d4d4d4;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      background: #4e4e4e;
+    }
+
+    .metadata {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+      gap: 15px;
+      margin-bottom: 20px;
+      padding: 15px;
+      background: #2d2d30;
+      border-radius: 4px;
+    }
+
+    .metadata-item {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .metadata-label {
+      font-size: 11px;
+      color: #858585;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .metadata-value {
+      font-size: 13px;
+      color: #d4d4d4;
+      font-family: 'Courier New', monospace;
+    }
+
+    .toggle-switch {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-top: 10px;
+      padding: 10px;
+      background: #2d2d30;
+      border-radius: 4px;
+    }
+
+    .toggle-switch label {
+      font-size: 12px;
+      color: #d4d4d4;
+      user-select: none;
+      cursor: pointer;
+    }
+
+    .switch {
+      position: relative;
+      display: inline-block;
+      width: 44px;
+      height: 24px;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+    }
+
+    .slider {
+      position: absolute;
+      cursor: pointer;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background-color: #3c3c3c;
+      transition: .3s;
+      border-radius: 24px;
+    }
+
+    .slider:before {
+      position: absolute;
+      content: "";
+      height: 18px;
+      width: 18px;
+      left: 3px;
+      bottom: 3px;
+      background-color: white;
+      transition: .3s;
+      border-radius: 50%;
+    }
+
+    input:checked + .slider {
+      background-color: #007acc;
+    }
+
+    input:checked + .slider:before {
+      transform: translateX(20px);
+    }
+
+    .control-buttons {
+      display: flex;
+      gap: 5px;
+      margin-top: 10px;
+    }
+
+    .btn-small {
+      padding: 6px 12px;
+      background: #3c3c3c;
+      border: 1px solid #3e3e42;
+      border-radius: 4px;
+      color: #d4d4d4;
+      font-size: 11px;
+      cursor: pointer;
+      flex: 1;
+    }
+
+    .btn-small:hover {
+      background: #4e4e4e;
+    }
+
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: rgba(0, 0, 0, 0.8);
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .modal-overlay.active {
+      display: flex;
+    }
+
+    .modal {
+      background: #252526;
+      border: 1px solid #3e3e42;
+      border-radius: 8px;
+      max-width: 800px;
+      max-height: 80vh;
+      width: 90%;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .modal-header {
+      padding: 20px;
+      border-bottom: 1px solid #3e3e42;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .modal-header h2 {
+      font-size: 16px;
+      color: #fff;
+      margin: 0;
+    }
+
+    .modal-close {
+      background: none;
+      border: none;
+      color: #858585;
+      font-size: 24px;
+      cursor: pointer;
+      padding: 0;
+      width: 30px;
+      height: 30px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .modal-close:hover {
+      color: #fff;
+    }
+
+    .modal-body {
+      padding: 20px;
+      overflow-y: auto;
+      flex: 1;
+    }
+
+    .modal-footer {
+      padding: 20px;
+      border-top: 1px solid #3e3e42;
+      display: flex;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .edit-form {
+      display: flex;
+      flex-direction: column;
+      gap: 15px;
+    }
+
+    .form-group {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .form-label {
+      font-size: 12px;
+      color: #858585;
+      text-transform: uppercase;
+      font-weight: 600;
+    }
+
+    .form-input,
+    .form-textarea {
+      padding: 10px 12px;
+      background: #3c3c3c;
+      border: 1px solid #3e3e42;
+      border-radius: 4px;
+      color: #d4d4d4;
+      font-size: 13px;
+      font-family: 'Courier New', monospace;
+    }
+
+    .form-input:focus,
+    .form-textarea:focus {
+      outline: none;
+      border-color: #007acc;
+    }
+
+    .form-textarea {
+      min-height: 100px;
+      resize: vertical;
+    }
+
+    .btn-secondary {
+      padding: 8px 16px;
+      background: #3c3c3c;
+      border: 1px solid #3e3e42;
+      border-radius: 4px;
+      color: white;
+      font-size: 13px;
+      cursor: pointer;
+      font-weight: 500;
+    }
+
+    .btn-secondary:hover {
+      background: #4e4e4e;
+    }
+
+    .edit-warning {
+      background: #5a1e1e;
+      border: 1px solid #7a2e2e;
+      padding: 12px;
+      border-radius: 4px;
+      color: #f48771;
+      font-size: 12px;
+      margin-bottom: 15px;
+    }
+
+    .edit-warning strong {
+      color: #ff6b6b;
+    }
+  </style>
+</head>
+<body>
+  <div class="sidebar">
+    <div class="sidebar-header">
+      <h1><span class="redis-icon">🔴</span> Redis Data Viewer</h1>
+      <div id="prefixBadge" style="padding: 8px 12px; background: #3c3c3c; border-radius: 4px; margin-top: 10px; font-size: 12px; font-family: 'Courier New', monospace; color: #4ec9b0; display: none;">
+        <strong>Prefix:</strong> <span id="prefixValue"></span>
+      </div>
+      <div class="toggle-switch">
+        <label class="switch">
+          <input type="checkbox" id="showOnlyPrefix" checked onchange="togglePrefixFilter()">
+          <span class="slider"></span>
+        </label>
+        <label for="showOnlyPrefix">Show only prefixed keys</label>
+      </div>
+      <div class="control-buttons">
+        <button class="btn-small" onclick="expandAllGroups()">▼ Expand All</button>
+        <button class="btn-small" onclick="collapseAllGroups()">▶ Collapse All</button>
+      </div>
+      <div class="search-box">
+        <input type="text" id="searchKeys" placeholder="Search keys..." />
+        <button class="btn" onclick="loadKeys()">🔄</button>
+      </div>
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-label">Total Keys</div>
+          <div class="stat-value" id="totalKeys">0</div>
+        </div>
+        <div class="stat">
+          <div class="stat-label">Filtered</div>
+          <div class="stat-value" id="filteredKeys">0</div>
+        </div>
+      </div>
+    </div>
+    <div class="key-list" id="keyList">
+      <div class="loading">
+        <div class="loading-spinner"></div>
+        <p>Click refresh to load keys...</p>
+      </div>
+    </div>
+  </div>
+
+  <div class="content">
+    <div class="content-header">
+      <div class="key-path" id="currentKey">
+        <span>No key selected</span>
+      </div>
+      <div class="content-actions">
+        <button class="btn" onclick="downloadKeyData()" id="downloadBtn">💾 Download All</button>
+        <button class="btn" onclick="openEditModal()" id="editBtn" style="display: none;">✏️ Edit</button>
+        <button class="btn" onclick="refreshCurrentKey()" id="refreshBtn" style="display: none;">🔄 Refresh</button>
+        <button class="btn btn-danger" onclick="deleteCurrentKey()" id="deleteBtn" style="display: none;">🗑️ Delete</button>
+      </div>
+    </div>
+    <div class="content-body" id="contentBody">
+      <div class="empty-state">
+        <div class="empty-icon">📦</div>
+        <h3>Select a key from the sidebar</h3>
+        <p>Choose a Redis key to view its contents</p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auth Modal for API Key -->
+  <div id="authModal" style="display: none; position: fixed; z-index: 2000; left: 0; top: 0; width: 100%; height: 100%; background-color: rgba(0, 0, 0, 0.7);">
+    <div style="background: #2d2d30; margin: 15% auto; padding: 40px; border-radius: 12px; width: 90%; max-width: 500px; box-shadow: 0 20px 60px rgba(0, 0, 0, 0.4); text-align: center; color: #d4d4d4;">
+      <div style="font-size: 48px; margin-bottom: 20px;">🔐</div>
+      <h2 style="font-size: 24px; margin-bottom: 10px;">Debug API Key Required</h2>
+      <p style="color: #aaa; margin-bottom: 25px; font-size: 14px;">Enter the debug API key to access Redis viewer</p>
+      <input type="password" id="authApiKeyInput" placeholder="Enter debug API key..." autofocus style="width: 100%; padding: 12px; border: 2px solid #3e3e42; background: #1e1e1e; color: #d4d4d4; border-radius: 6px; font-size: 14px; margin-bottom: 20px; font-family: 'Courier New', monospace;">
+      <button onclick="submitApiKey()" style="width: 100%; padding: 12px; background: #dc3545; color: white; border: none; border-radius: 6px; font-size: 16px; font-weight: 600; cursor: pointer;">Authenticate</button>
+    </div>
+  </div>
+
+  <script>
+    let apiKey = null; // Store API key in memory
+    let allKeys = [];
+    let currentSelectedKey = null;
+    let currentKeyData = null;
+    let keyPrefix = '';
+    let showOnlyPrefix = true;
+    let collapsedGroups = new Set();
+
+    // Auth Modal Functions
+    function showAuthModal() {
+      document.getElementById('authModal').style.display = 'block';
+      document.getElementById('authApiKeyInput').focus();
+    }
+
+    function hideAuthModal() {
+      document.getElementById('authModal').style.display = 'none';
+    }
+
+    function submitApiKey() {
+      const input = document.getElementById('authApiKeyInput');
+      const key = input.value.trim();
+      
+      if (!key) {
+        alert('Please enter an API key');
+        return;
+      }
+      
+      apiKey = key;
+      sessionStorage.setItem('debugApiKey', key);
+      hideAuthModal();
+      
+      // Auto-load keys after auth
+      loadKeys();
+    }
+
+    // Allow Enter key to submit
+    document.addEventListener('DOMContentLoaded', () => {
+      document.getElementById('authApiKeyInput').addEventListener('keypress', (e) => {
+        if (e.key === 'Enter') {
+          submitApiKey();
+        }
+      });
+      
+      // Check for stored key
+      const storedKey = sessionStorage.getItem('debugApiKey');
+      if (storedKey) {
+        apiKey = storedKey;
+      } else {
+        showAuthModal();
+      }
+    });
+
+    // Determine base path
+    function getBasePath() {
+      const pathname = window.location.pathname;
+      const publicIndex = pathname.indexOf('/public/');
+      if (publicIndex > 0) {
+        return pathname.substring(0, publicIndex);
+      }
+      return '';
+    }
+    
+    const BASE_PATH = getBasePath();
+
+    async function loadKeys() {
+      const keyList = document.getElementById('keyList');
+      keyList.innerHTML = '<div class="loading"><div class="loading-spinner"></div><p>Loading keys from Redis...</p></div>';
+
+      try {
+        // Check API key
+        if (!apiKey) {
+          showAuthModal();
+          return;
+        }
+        
+        // Fetch all keys (both prefixed and unprefixed)
+        Keys = [];const client = await fetch(`${BASE_PATH}/api/debug/redis/keys`, {
+          headers: { 'x-debug-key': apiKey }
+        }).then(r => {
+          if (r.status === 401 || r.status === 403) {
+            apiKey = null;
+            sessionStorage.removeItem('debugApiKey');
+            showAuthModal();
+            throw new Error('Invalid API key');
+          }
+          return r.json();
+        });
+        const prefixedKeys = client.keys || [];
+        keyPrefix = client.prefix || '';
+        let unprefixedKeys = [];
+        
+        // Also fetch unprefixed keys if we have a prefix
+        if (keyPrefix) {
+          try {
+            const unprefixedResponse = await fetch(`${BASE_PATH}/api/debug/redis/keys?all=true`, {
+              headers: { 'x-debug-key': apiKey }
+            });
+            const unprefixedData = await unprefixedResponse.json();
+            // Get keys that don't start with prefix
+            unprefixedKeys = (unprefixedData.allKeys || []).filter(k => !k.key.startsWith(keyPrefix));
+          } catch (err) {
+            console.warn('Could not fetch unprefixed keys:', err);
+          }
+        }
+        
+        // Combine all keys
+        allKeys = [...prefixedKeys, ...unprefixedKeys];
+        
+        // Show prefix badge if prefix exists
+        if (keyPrefix) {
+          document.getElementById('prefixBadge').style.display = 'block';
+          document.getElementById('prefixValue').textContent = keyPrefix;
+        } else {
+          document.getElementById('prefixBadge').style.display = 'none';
+        }
+        
+        document.getElementById('totalKeys').textContent = allKeys.length;
+        renderKeyList();
+      } catch (error) {
+        console.error('Error loading keys:', error);
+        keyList.innerHTML = `<div class="empty-state"><div class="empty-icon">❌</div><h3>Error loading keys</h3><p>${error.message}</p></div>`;
+      }
+    }
+
+    function togglePrefixFilter() {
+      showOnlyPrefix = document.getElementById('showOnlyPrefix').checked;
+      renderKeyList();
+    }
+
+    function expandAllGroups() {
+      collapsedGroups.clear();
+      renderKeyList();
+    }
+
+    function collapseAllGroups() {
+      // Get all group prefixes from current filtered keys
+      const filtered = showOnlyPrefix && keyPrefix 
+        ? allKeys.filter(k => k.key.startsWith(keyPrefix))
+        : allKeys;
+      
+      const groups = new Set();
+      filtered.forEach(keyObj => {
+        const parts = keyObj.key.split(':');
+        const prefix = parts[0] || 'other';
+        groups.add(prefix);
+      });
+      
+      // Add all groups to collapsed set
+      groups.forEach(prefix => collapsedGroups.add(prefix));
+      renderKeyList();
+    }
+
+    function renderKeyList() {
+      const searchTerm = document.getElementById('searchKeys').value.toLowerCase();
+      
+      // Filter by prefix toggle
+      let filtered = allKeys;
+      if (showOnlyPrefix && keyPrefix) {
+        filtered = filtered.filter(k => k.key.startsWith(keyPrefix));
+      }
+      
+      // Filter by search term
+      if (searchTerm) {
+        filtered = filtered.filter(k => k.key.toLowerCase().includes(searchTerm));
+      }
+
+      document.getElementById('filteredKeys').textContent = filtered.length;
+
+      // Group keys by prefix
+      const groups = {};
+      filtered.forEach(keyObj => {
+        const parts = keyObj.key.split(':');
+        const prefix = parts[0] || 'other';
+        
+        if (!groups[prefix]) {
+          groups[prefix] = [];
+        }
+        groups[prefix].push(keyObj);
+      });
+
+      const keyList = document.getElementById('keyList');
+      
+      if (filtered.length === 0) {
+        keyList.innerHTML = '<div class="empty-state"><div class="empty-icon">🔍</div><h3>No keys found</h3><p>Try a different search term</p></div>';
+        return;
+      }
+
+      let html = '';
+      const sortedPrefixes = Object.keys(groups).sort();
+
+      sortedPrefixes.forEach(prefix => {
+        const keys = groups[prefix];
+        const isCollapsed = collapsedGroups.has(prefix);
+        
+        html += `
+          <div class="key-group">
+            <div class="key-group-header" onclick="toggleGroup('${prefix.replace(/'/g, "\\'")}')">
+              <div class="key-group-title">
+                <span class="collapse-icon ${isCollapsed ? 'collapsed' : ''}" id="icon-${prefix}">▼</span>
+                <span>${prefix}</span>
+              </div>
+              <span class="key-group-count">${keys.length}</span>
+            </div>
+            <div id="group-${prefix}" style="display: ${isCollapsed ? 'none' : 'block'}">
+              ${keys.map(keyObj => `
+                <div class="key-item ${currentSelectedKey === keyObj.key ? 'active' : ''}" onclick="selectKey('${keyObj.key.replace(/'/g, "\\'")}')">
+                  <span class="key-name">${keyObj.key}</span>
+                  <span class="key-type type-${keyObj.type}">${keyObj.type}</span>
+                </div>
+              `).join('')}
+            </div>
+          </div>
+        `;
+      });
+
+      keyList.innerHTML = html;
+    }
+
+    function toggleGroup(prefix) {
+      const group = document.getElementById(`group-${prefix}`);
+      const icon = document.getElementById(`icon-${prefix}`);
+      
+      if (group.style.display === 'none') {
+        group.style.display = 'block';
+        icon.classList.remove('collapsed');
+        collapsedGroups.delete(prefix);
+      } else {
+        group.style.display = 'none';
+        icon.classList.add('collapsed');
+        collapsedGroups.add(prefix);
+      }
+    }
+
+    async function selectKey(key) {
+      currentSelectedKey = key;
+      
+      // Save scroll position before re-render
+      const keyList = document.getElementById('keyList');
+      const scrollPos = keyList.scrollTop;
+      
+      renderKeyList(); // Update active state
+      
+      // Restore scroll position after re-render
+      requestAnimationFrame(() => {
+        keyList.scrollTop = scrollPos;
+      });
+      
+      document.getElementById('currentKey').innerHTML = `<span>${key}</span>`;
+      
+      // Show Edit button only for provdata keys
+      const isProvdata = key.toLowerCase().includes('provdata');
+      document.getElementById('editBtn').style.display = isProvdata ? 'block' : 'none';
+      
+      document.getElementById('refreshBtn').style.display = 'block';
+      document.getElementById('deleteBtn').style.display = 'block';
+
+      const contentBody = document.getElementById('contentBody');
+      contentBody.innerHTML = '<div class="loading"><div class="loading-spinner"></div><p>Loading key data...</p></div>';
+
+      try {
+        if (!apiKey) {
+          showAuthModal();
+          return;
+        }
+        
+        const response = await fetch(`${BASE_PATH}/api/debug/redis/key/${encodeURIComponent(key)}`, {
+          headers: { 'x-debug-key': apiKey }
+        });
+        
+        if (response.status === 401 || response.status === 403) {
+          apiKey = null;
+          sessionStorage.removeItem('debugApiKey');
+          showAuthModal();
+          throw new Error('Invalid API key');
+        }
+        
+        if (!response.ok) throw new Error('Failed to fetch key data');
+        
+        const data = await response.json();
+        currentKeyData = data; // Store for download
+        renderKeyData(data);
+      } catch (error) {
+        console.error('Error loading key data:', error);
+        contentBody.innerHTML = `<div class="empty-state"><div class="empty-icon">❌</div><h3>Error loading data</h3><p>${error.message}</p></div>`;
+      }
+    }
+
+    function renderKeyData(data) {
+      const contentBody = document.getElementById('contentBody');
+      
+      // Metadata section
+      let html = '<div class="metadata">';
+      html += `<div class="metadata-item"><div class="metadata-label">Type</div><div class="metadata-value"><span class="key-type type-${data.type}">${data.type}</span></div></div>`;
+      html += `<div class="metadata-item"><div class="metadata-label">TTL</div><div class="metadata-value">${data.ttl === -1 ? '<span class="ttl-badge no-expiry">∞ No expiry</span>' : `<span class="ttl-badge">⏱️ ${data.ttl}s</span>`}</div></div>`;
+      
+      if (data.type === 'hash') {
+        html += `<div class="metadata-item"><div class="metadata-label">Fields</div><div class="metadata-value">${Object.keys(data.value).length}</div></div>`;
+      } else if (data.type === 'list') {
+        html += `<div class="metadata-item"><div class="metadata-label">Length</div><div class="metadata-value">${data.value.length}</div></div>`;
+      } else if (data.type === 'zset') {
+        html += `<div class="metadata-item"><div class="metadata-label">Members</div><div class="metadata-value">${data.value.length}</div></div>`;
+      } else if (data.type === 'set') {
+        html += `<div class="metadata-item"><div class="metadata-label">Members</div><div class="metadata-value">${data.value.length}</div></div>`;
+      }
+      
+      html += '</div>';
+
+      // Data section
+      if (data.type === 'hash') {
+        html += '<table class="data-table"><thead><tr><th>Field</th><th>Value</th><th>Actions</th></tr></thead><tbody>';
+        for (const [field, value] of Object.entries(data.value)) {
+          const displayValue = tryFormatJSON(value);
+          html += `<tr>
+            <td class="field-name">${field}</td>
+            <td class="field-value">${escapeHtml(displayValue)}</td>
+            <td><button class="copy-btn" onclick='copyToClipboard(${JSON.stringify(value)})'>📋 Copy</button></td>
+          </tr>`;
+        }
+        html += '</tbody></table>';
+      } else if (data.type === 'string') {
+        const displayValue = tryFormatJSON(data.value);
+        html += `<div class="json-viewer"><pre>${escapeHtml(displayValue)}</pre></div>`;
+        html += `<button class="copy-btn" style="margin-top: 10px;" onclick='copyToClipboard(${JSON.stringify(data.value)})'>📋 Copy Value</button>`;
+      } else if (data.type === 'list') {
+        html += '<div>';
+        data.value.forEach((item, index) => {
+          const displayValue = tryFormatJSON(item);
+          html += `<div class="list-item">
+            <div class="list-index">[${index}]</div>
+            <div class="list-value">${escapeHtml(displayValue)}</div>
+          </div>`;
+        });
+        html += '</div>';
+      } else if (data.type === 'zset') {
+        html += '<div>';
+        data.value.forEach((item, index) => {
+          const displayValue = tryFormatJSON(item.member);
+          html += `<div class="zset-item">
+            <div class="zset-rank">#${index + 1}</div>
+            <div class="zset-score">${item.score}</div>
+            <div class="zset-member">${escapeHtml(displayValue)}</div>
+          </div>`;
+        });
+        html += '</div>';
+      } else if (data.type === 'set') {
+        html += '<div>';
+        Array.from(data.value).forEach((item, index) => {
+          const displayValue = tryFormatJSON(item);
+          html += `<div class="list-item">
+            <div class="list-index">[${index}]</div>
+            <div class="list-value">${escapeHtml(displayValue)}</div>
+          </div>`;
+        });
+        html += '</div>';
+      }
+
+      contentBody.innerHTML = html;
+    }
+
+    function tryFormatJSON(value) {
+      if (typeof value === 'object') {
+        return JSON.stringify(value, null, 2);
+      }
+      
+      try {
+        const parsed = JSON.parse(value);
+        return JSON.stringify(parsed, null, 2);
+      } catch {
+        return value;
+      }
+    }
+
+    function escapeHtml(text) {
+      const div = document.createElement('div');
+      div.textContent = text;
+      return div.innerHTML;
+    }
+    function copyToClipboard(text) {
+      navigator.clipboard.writeText(text).then(() => {
+        alert('Copied to clipboard!');
+      }).catch(err => {
+        console.error('Failed to copy:', err);
+      });
+    }
+
+    async function downloadKeyData() {
+      try {
+        if (!apiKey) {
+          showAuthModal();
+          return;
+        }
+        
+        // Show loading indicator
+        const originalText = document.getElementById('downloadBtn').textContent;
+        document.getElementById('downloadBtn').textContent = '⏳ Exporting...';
+        document.getElementById('downloadBtn').disabled = true;
+
+        // Fetch all keys with data in a single API call
+        const response = await fetch(`${BASE_PATH}/api/debug/redis/export`, {
+          headers: { 'x-debug-key': apiKey }
+        });
+        
+        if (response.status === 401 || response.status === 403) {
+          apiKey = null;
+          sessionStorage.removeItem('debugApiKey');
+          showAuthModal();
+          throw new Error('Invalid API key');
+        }
+        
+        if (!response.ok) throw new Error('Failed to export Redis data');
+        
+        const result = await response.json();
+        if (!result.success) throw new Error(result.error || 'Export failed');
+        
+        const exportData = result.data;
+
+        if (exportData.metadata.totalKeys === 0) {
+          alert('No data to export');
+          document.getElementById('downloadBtn').textContent = originalText;
+          document.getElementById('downloadBtn').disabled = false;
+          return;
+        }
+
+        // Create JSON blob
+        const jsonString = JSON.stringify(exportData, null, 2);
+        const blob = new Blob([jsonString], { type: 'application/json' });
+        
+        // Create download link
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        
+        // Generate filename with timestamp
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        a.download = `redis_export_${timestamp}.json`;
+        
+        // Trigger download
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+
+        const { successfulKeys, failedKeys } = exportData.metadata;
+        alert(`✅ Exported ${successfulKeys} keys successfully${failedKeys > 0 ? ` (${failedKeys} failed)` : ''}`);
+
+      } catch (error) {
+        console.error('Error exporting Redis data:', error);
+        alert('❌ Error exporting data: ' + error.message);
+      } finally {
+        // Restore button
+        document.getElementById('downloadBtn').textContent = '💾 Download All';
+        document.getElementById('downloadBtn').disabled = false;
+      }
+    }
+
+    function refreshCurrentKey() {
+      if (currentSelectedKey) {
+        selectKey(currentSelectedKey);
+      }
+    }
+
+    async function deleteCurrentKey() {
+      if (!currentSelectedKey) return;
+      
+      if (!confirm(`Are you sure you want to delete key: ${currentSelectedKey}?`)) {
+        return;
+      }
+
+      try {
+        if (!apiKey) {
+          showAuthModal();
+          return;
+        }
+        
+        const response = await fetch(`${BASE_PATH}/api/debug/redis/key/${encodeURIComponent(currentSelectedKey)}`, {
+          method: 'DELETE',
+          headers: { 'x-debug-key': apiKey }
+        });
+        
+        if (response.status === 401 || response.status === 403) {
+          apiKey = null;
+          sessionStorage.removeItem('debugApiKey');
+          showAuthModal();
+          throw new Error('Invalid API key');
+        }
+        
+        alert('Key deleted successfully');
+        currentSelectedKey = null;
+        currentKeyData = null;
+        document.getElementById('contentBody').innerHTML = '<div class="empty-state"><div class="empty-icon">✅</div><h3>Key Deleted</h3><p>Select another key from the sidebar</p></div>';
+        document.getElementById('currentKey').innerHTML = '<span>No key selected</span>';
+        document.getElementById('editBtn').style.display = 'none';
+        document.getElementById('refreshBtn').style.display = 'none';
+        document.getElementById('deleteBtn').style.display = 'none';
+        
+        loadKeys();
+      } catch (error) {
+        console.error('Error deleting key:', error);
+        alert('Error deleting key: ' + error.message);
+      }
+    }
+
+    function openEditModal() {
+      if (!currentKeyData || !currentSelectedKey) return;
+      
+      const modal = document.getElementById('editModal');
+      const formContainer = document.getElementById('editFormContainer');
+      
+      let formHtml = '<div class="edit-form">';
+      
+      if (currentKeyData.type === 'hash') {
+        // Create editable form for hash fields
+        for (const [field, value] of Object.entries(currentKeyData.value)) {
+          const displayValue = typeof value === 'object' ? JSON.stringify(value, null, 2) : value;
+          formHtml += `
+            <div class="form-group">
+              <label class="form-label">${escapeHtml(field)}</label>
+              <textarea class="form-textarea" data-field="${escapeHtml(field)}" rows="3">${escapeHtml(displayValue)}</textarea>
+            </div>
+          `;
+        }
+      } else if (currentKeyData.type === 'string') {
+        // Edit string value
+        const displayValue = typeof currentKeyData.value === 'object' ? JSON.stringify(currentKeyData.value, null, 2) : currentKeyData.value;
+        formHtml += `
+          <div class="form-group">
+            <label class="form-label">Value</label>
+            <textarea class="form-textarea" id="stringValue" rows="10">${escapeHtml(displayValue)}</textarea>
+          </div>
+        `;
+      } else {
+        formHtml += `<p style="color: #858585;">Editing not supported for ${currentKeyData.type} type. Only hash and string types can be edited.</p>`;
+      }
+      
+      formHtml += '</div>';
+      formContainer.innerHTML = formHtml;
+      modal.classList.add('active');
+    }
+
+    function closeEditModal() {
+      const modal = document.getElementById('editModal');
+      modal.classList.remove('active');
+    }
+
+    async function saveKeyData() {
+      if (!currentSelectedKey || !currentKeyData) return;
+      
+      try {
+        let updatePayload = {
+          key: currentSelectedKey,
+          type: currentKeyData.type
+        };
+        
+        if (currentKeyData.type === 'hash') {
+          // Collect all field values from form
+          const fields = {};
+          const textareas = document.querySelectorAll('#editFormContainer textarea[data-field]');
+          
+          textareas.forEach(textarea => {
+            const field = textarea.getAttribute('data-field');
+            let value = textarea.value;
+            
+            // Try to parse as JSON if it looks like JSON
+            try {
+              if (value.trim().startsWith('{') || value.trim().startsWith('[')) {
+                value = JSON.parse(value);
+              }
+            } catch (e) {
+              // Keep as string if not valid JSON
+            }
+            
+            fields[field] = value;
+          });
+          
+          updatePayload.value = fields;
+        } else if (currentKeyData.type === 'string') {
+          let value = document.getElementById('stringValue').value;
+          
+          // Try to parse as JSON if it looks like JSON
+          try {
+            if (value.trim().startsWith('{') || value.trim().startsWith('[')) {
+              value = JSON.parse(value);
+            }
+          } catch (e) {
+            // Keep as string if not valid JSON
+          }
+          
+          updatePayload.value = value;
+        } else {
+          alert('Cannot edit this data type');
+          return;
+        }
+        
+        // Send update request
+        const response = await fetch(`${BASE_PATH}/api/debug/redis/key/${encodeURIComponent(currentSelectedKey)}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify(updatePayload)
+        });
+        
+        if (!response.ok) {
+          const error = await response.json();
+          throw new Error(error.error || 'Failed to update key');
+        }
+        
+        const result = await response.json();
+        
+        if (result.success) {
+          alert('✅ Provdata updated successfully!');
+          closeEditModal();
+          // Refresh the key data to show updated values
+          await selectKey(currentSelectedKey);
+        } else {
+          throw new Error(result.error || 'Update failed');
+        }
+      } catch (error) {
+        console.error('Error updating key:', error);
+        alert('❌ Error updating key: ' + error.message);
+      }
+    }
+
+   
+    // Search handler
+    document.getElementById('searchKeys').addEventListener('input', renderKeyList);
+
+    // Initial load
+    loadKeys();
+  </script>
+
+  <!-- Edit Modal -->
+  <div class="modal-overlay" id="editModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h2>✏️ Edit Provdata Key</h2>
+        <button class="modal-close" onclick="closeEditModal()">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="edit-warning">
+          <strong>⚠️ Warning:</strong> You are editing provdata for testing purposes. Changes will affect the current environment.
+        </div>
+        <div id="editFormContainer"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn-secondary" onclick="closeEditModal()">Cancel</button>
+        <button class="btn" onclick="saveKeyData()">💾 Save Changes</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

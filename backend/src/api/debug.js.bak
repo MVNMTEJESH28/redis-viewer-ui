@@ -1,0 +1,1117 @@
+/**
+ * Debug API - Redis data inspector endpoints
+ */
+
+const { createLogger } = require('../shared/legacy/logger');
+const redis = require('../infrastructure/database/redis');
+const { debugAuth } = require('../infrastructure/middleware/debug-auth-middleware');
+const userManager = require('../domains/users/user-manager');
+const sessionManager = require('../domains/sessions/session-manager');
+const messageStore = require('../domains/messaging/storage/message-store');
+const standardMessageStore = require('../domains/messaging/storage/standard-message-store');
+const shortlinkService = require('../shared/services/shortlink-service');
+const { REDIS_KEYS } = require('../shared/constants/constants');
+
+const logger = createLogger({ name: 'debug-api' });
+
+// Security: Maximum iteration limits to prevent DoS attacks
+const MAX_MESSAGE_KEYS = 10000;
+
+function createTimestamp(index = 0) {
+  return new Date(Date.now() - index * 60000).toISOString();
+}
+
+function createMessage(sessionId, direction, messageType, text, index = 0, extra = {}) {
+  const messageId = `${sessionId}-${messageType}-${index}`;
+  return {
+    messageId,
+    sessionId,
+    direction,
+    messageType,
+    text,
+    timestamp: createTimestamp(index),
+    ...extra
+  };
+}
+
+async function seedConversation(sessionId, count, variant = 'mixed') {
+  const longText = 'LONG_MESSAGE_'.repeat(300);
+  for (let i = 0; i < count; i++) {
+    const typeCycle = i % 5;
+    const direction = typeCycle % 2 === 0 ? 'inbound' : 'outbound';
+    const messageType = (() => {
+      if (typeCycle === 2) {
+        return 'system';
+      }
+      if (variant === 'assist' && typeCycle === 3) {
+        return 'assist';
+      }
+      if (variant === 'concierge' && typeCycle === 4) {
+        return 'concierge';
+      }
+      return 'text';
+    })();
+    const unicodeText = 'Multilingual test: \u4f60\u597d \u0645\u0631\u062d\u0628\u0627 \ud83d\ude80 \ud83d\ude0a';
+    const text =
+      i === 0
+        ? `${variant.toUpperCase()} conversation start`
+        : i === count - 1
+          ? longText
+          : i % 7 === 0
+            ? unicodeText
+            : `${variant} message ${i}`;
+
+    const message = createMessage(sessionId, direction, messageType, text, i, {
+      messageTimestamp: (Date.now() - i * 60000).toString(),
+      source: variant
+    });
+
+    await messageStore.storeMessage(sessionId, message);
+
+    if (i % 3 === 0) {
+      await standardMessageStore.storeReadyMessage(sessionId, {
+        ...message,
+        status: 'READY'
+      });
+    } else {
+      await standardMessageStore.storePendingMessage(sessionId, {
+        ...message,
+        status: 'UNPROCESSED'
+      });
+    }
+  }
+
+  // Intentional duplicate (dedup key path should skip duplicate insert)
+  const duplicate = createMessage(sessionId, 'inbound', 'text', 'duplicate-test', 999, {
+    messageId: `${sessionId}-duplicate-fixed-id`
+  });
+  await messageStore.storeMessage(sessionId, duplicate);
+  await messageStore.storeMessage(sessionId, duplicate);
+
+  // Semantic duplicates (different IDs) to test repeated message rendering.
+  await messageStore.storeMessage(sessionId, createMessage(sessionId, 'inbound', 'text', 'duplicate-content', 1001));
+  await messageStore.storeMessage(sessionId, createMessage(sessionId, 'inbound', 'text', 'duplicate-content', 1002));
+
+  // Typing key path used by viewer type rendering
+  await standardMessageStore.storeReadyMessage(sessionId, {
+    messageId: `${sessionId}-typing-on`,
+    sessionId,
+    direction: 'outbound',
+    messageType: 'typing_on',
+    _isTypingNotification: true,
+    timestamp: new Date().toISOString(),
+    messageTimestamp: Date.now().toString()
+  });
+}
+
+async function createDemoDataset(options = {}) {
+  const client = redis.getRedisClient();
+  const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+  const withPrefix = (key) => (keyPrefix ? `${keyPrefix}${key}` : key);
+
+  const brands = Array.isArray(options.brands) && options.brands.length >= 3
+    ? options.brands.slice(0, 3)
+    : ['bjs', 'walmart', 'target'];
+
+  const runId = Date.now().toString(36);
+  const sharedExternalUser = `shared-user-${runId}`;
+  const seeded = {
+    brands,
+    users: [],
+    sessions: [],
+    sessionsByState: {
+      active: [],
+      resolved: [],
+      expired: []
+    },
+    specialKeys: []
+  };
+
+  for (const brandId of brands) {
+    const externalUsers = [
+      sharedExternalUser,
+      `${brandId}-user-a-${runId}`,
+      `${brandId}-user-b-${runId}`
+    ];
+
+    for (const externalUserId of externalUsers) {
+      const user = await userManager.getOrCreateUser(brandId, externalUserId, {
+        firstName: `FN-${externalUserId.substring(0, 8)}`,
+        lastName: `LN-${brandId}`,
+        locale: 'en-US',
+        vip: externalUserId.includes('a'),
+        nested: {
+          preferences: {
+            channel: 'standard',
+            notifications: true
+          }
+        }
+      });
+
+      seeded.users.push({
+        brandId,
+        externalUserId,
+        internalUserId: user.internalUserId,
+        sessionId: user.sessionId
+      });
+
+      // Build same-user multi-session scenarios.
+      const extraSessionA = await userManager.createSession(user.internalUserId);
+      const extraSessionB = await sessionManager.createSession(user.internalUserId, brandId, externalUserId, 'standard');
+      const extraSessionExpired = await sessionManager.createSession(user.internalUserId, brandId, externalUserId, 'standard');
+
+      seeded.sessions.push(
+        user.sessionId,
+        extraSessionA.sessionId,
+        extraSessionB.sessionId,
+        extraSessionExpired.sessionId
+      );
+      seeded.sessionsByState.active.push(user.sessionId, extraSessionA.sessionId);
+      seeded.sessionsByState.resolved.push(extraSessionB.sessionId);
+      seeded.sessionsByState.expired.push(extraSessionExpired.sessionId);
+
+      await sessionManager.updateSession(extraSessionA.sessionId, {
+        routingDestination: 'assist',
+        assistState: 'pending',
+        lastMessageAt: createTimestamp(1)
+      });
+
+      await sessionManager.endSession(extraSessionB.sessionId);
+      await sessionManager.updateSession(extraSessionExpired.sessionId, {
+        state: 'expired',
+        endedAt: createTimestamp(2),
+        lastMessageAt: createTimestamp(2)
+      });
+
+      // Different TTL windows for testing
+      await redis.expire(REDIS_KEYS.SESSION.replace('{sessionId}', user.sessionId), 30);
+      await redis.expire(REDIS_KEYS.SESSION.replace('{sessionId}', extraSessionA.sessionId), 300);
+      await redis.expire(REDIS_KEYS.SESSION.replace('{sessionId}', extraSessionB.sessionId), 1800);
+      await redis.expire(REDIS_KEYS.SESSION.replace('{sessionId}', extraSessionExpired.sessionId), 1);
+
+      await seedConversation(user.sessionId, 1, 'single');
+      await seedConversation(extraSessionA.sessionId, 10, 'assist');
+      await seedConversation(extraSessionB.sessionId, 50, 'concierge');
+      await seedConversation(extraSessionExpired.sessionId, 1, 'system');
+
+      await userManager.linkMessengerToken('standard', `token-${brandId}-${externalUserId}`, user.internalUserId);
+    }
+
+    // Brand-level keys used by admin and viewer flows.
+    await redis.set(`brandMapping:${brandId}-destination`, {
+      destinationId: `${brandId}-destination`,
+      brandId,
+      createdAt: new Date().toISOString(),
+      source: 'demo-seeder'
+    });
+
+    await redis.set(`provdata:${brandId}`, {
+      brandId,
+      channelConfig: {
+        standard: { enabled: true },
+        assist: { enabled: true }
+      },
+      nested: {
+        cards: {
+          welcome: {
+            title: `Welcome ${brandId}`,
+            body: 'Nested JSON for viewer edit/export test'
+          }
+        }
+      }
+    });
+    await redis.expire(`provdata:${brandId}`, 86400);
+
+    await redis.setWithTTL(`survey:demo-${brandId}-${runId}`, {
+      surveyId: `demo-${brandId}-${runId}`,
+      brandId,
+      type: 'CSAT',
+      createdAt: new Date().toISOString()
+    }, 604800);
+
+    await redis.setWithTTL(`webform:demo-${brandId}-${runId}`, {
+      token: `demo-${brandId}-${runId}`,
+      brandId,
+      title: `Webform ${brandId}`,
+      createdAt: new Date().toISOString()
+    }, 1800);
+
+    await redis.setWithTTL(`assist:interaction:demo-${brandId}-${runId}`, {
+      assistInteractionId: `demo-${brandId}-${runId}`,
+      brandId,
+      state: 'ACTIVE',
+      createdAt: new Date().toISOString()
+    }, 604800);
+
+    await redis.setWithTTL(`concierge:conversation:demo-${brandId}-${runId}`, {
+      conciergeConversationId: `demo-${brandId}-${runId}`,
+      brandId,
+      state: 'open',
+      createdAt: new Date().toISOString()
+    }, 604800);
+
+    await redis.setWithTTL(`connection:demo-${brandId}-${runId}`, {
+      brandId,
+      sessionId: seeded.sessionsByState.active[0],
+      connectedAt: new Date().toISOString()
+    }, 300);
+
+    const shortlink = await shortlinkService.createShortlink(
+      `https://example.com/${brandId}/demo/${runId}`,
+      { expiresIn: 1800, brandId, createdBy: 'debug-demo-seeder' }
+    );
+    seeded.specialKeys.push(`shortlink:${shortlink.token}`);
+  }
+
+  // Duplicate session ID edge case: map another user to same session pointer.
+  if (seeded.users.length >= 2 && seeded.sessions.length > 0) {
+    await redis.set(
+      REDIS_KEYS.USER_INTERNAL_SESSION.replace('{internalUserId}', seeded.users[1].internalUserId),
+      seeded.sessions[0]
+    );
+  }
+
+  // TTL matrix and edge-case keys
+  await redis.setWithTTL('demo:ttl:30s', { ttl: '30s', createdAt: new Date().toISOString() }, 30);
+  await redis.setWithTTL('demo:ttl:5m', { ttl: '5m', createdAt: new Date().toISOString() }, 300);
+  await redis.setWithTTL('demo:ttl:30m', { ttl: '30m', createdAt: new Date().toISOString() }, 1800);
+  await redis.setWithTTL('demo:ttl:1d', { ttl: '1d', createdAt: new Date().toISOString() }, 86400);
+  await redis.setWithTTL('demo:ttl:7d', { ttl: '7d', createdAt: new Date().toISOString() }, 604800);
+  await redis.set('demo:ttl:no-expiry', { ttl: 'none', createdAt: new Date().toISOString() });
+  await redis.setWithTTL('demo:ttl:expired-soon', { ttl: 'expires-immediately', createdAt: new Date().toISOString() }, 1);
+
+  await redis.set('demo:edge:nested-json', {
+    level1: {
+      level2: {
+        level3: {
+          value: 'deep',
+          list: [1, 2, { flag: true }]
+        }
+      }
+    }
+  });
+  await redis.set('demo:edge:invalid-json-string', '{"broken": true,,"why":"invalid"}');
+  await redis.set('demo:edge:unicode', 'Unicode sample: \u20ac \u00a9 \u4f60\u597d \ud83c\udf0d');
+
+  // Empty collections cannot persist in Redis; keep explicit markers to test UX handling.
+  await redis.set('demo:edge:empty-list-marker', { note: 'Redis removes empty lists automatically' });
+  await redis.set('demo:edge:empty-hash-marker', { note: 'Redis removes empty hashes automatically' });
+  await redis.set('demo:edge:empty-set-marker', { note: 'Redis removes empty sets automatically' });
+
+  // Huge list for pagination/render testing.
+  const hugeListKey = 'demo:edge:huge-list';
+  for (let i = 0; i < 250; i++) {
+    await redis.rpush(hugeListKey, {
+      idx: i,
+      payload: `huge-item-${i}`,
+      ts: createTimestamp(i)
+    });
+  }
+
+  // Advanced Redis types via raw client.
+  await client.xadd(withPrefix('demo:advanced:stream'), '*', 'type', 'stream', 'runId', runId, 'value', 'entry-1');
+  await client.xadd(withPrefix('demo:advanced:stream'), '*', 'type', 'stream', 'runId', runId, 'value', 'entry-2');
+
+  await client.setbit(withPrefix('demo:advanced:bitmap'), 1, 1);
+  await client.setbit(withPrefix('demo:advanced:bitmap'), 10, 1);
+
+  await client.pfadd(withPrefix('demo:advanced:hll'), 'user-a', 'user-b', 'user-c', 'user-a');
+
+  await client.geoadd(
+    withPrefix('demo:advanced:geo'),
+    -74.00597, 40.71427, 'newyork',
+    -118.24368, 34.05223, 'losangeles',
+    -87.65005, 41.85003, 'chicago'
+  );
+
+  seeded.specialKeys.push(
+    'demo:advanced:stream',
+    'demo:advanced:bitmap',
+    'demo:advanced:hll',
+    'demo:advanced:geo',
+    hugeListKey,
+    'demo:edge:nested-json',
+    'demo:edge:invalid-json-string',
+    'demo:edge:unicode'
+  );
+
+  const sampleKeysByType = {
+    string: [
+      'demo:ttl:no-expiry',
+      'demo:edge:invalid-json-string',
+      `shortlink:<generated-${runId}>`
+    ],
+    hash: [
+      'user:internal:{internalUserId}:profile',
+      'session:{sessionId}',
+      'messages:{sessionId}:typing'
+    ],
+    list: [
+      'messages:{sessionId}',
+      'messages:{sessionId}:pending',
+      'demo:edge:huge-list'
+    ],
+    set: [
+      'brand:{brandId}:users',
+      'messages:{sessionId}:ids'
+    ],
+    zset: [
+      'messages:{sessionId}:ready'
+    ],
+    stream: [
+      'demo:advanced:stream'
+    ],
+    bitmap: [
+      'demo:advanced:bitmap'
+    ],
+    hyperloglog: [
+      'demo:advanced:hll'
+    ],
+    geo: [
+      'demo:advanced:geo'
+    ]
+  };
+
+  const viewerFeatureCoverage = {
+    loadKeys: ['All seeded keys and key groups are listed via /api/debug/redis/keys'],
+    search: ['Use runId fragment in key names and brand names (bjs, walmart, target)'],
+    prefixFiltering: ['Works with REDIS_KEY_PREFIX and mixed prefixed/non-prefixed datasets'],
+    keyDetails: ['String/hash/list/set/zset plus advanced types for unsupported-type fallback validation'],
+    delete: ['Delete any demo:* key or generated shortlink key'],
+    editProvdata: ['provdata:bjs, provdata:walmart, provdata:target'],
+    export: ['Full dataset export from /api/debug/redis/export'],
+    ttlDisplay: ['demo:ttl:* keys and mixed session TTLs'],
+    typeRendering: ['messages:* lists/zsets, user/session hashes, brand/user sets, advanced raw types']
+  };
+
+  return {
+    runId,
+    keyPrefix,
+    brands,
+    usersCreated: seeded.users.length,
+    sessionsCreated: seeded.sessions.length,
+    sessionsByState: seeded.sessionsByState,
+    sampleUsers: seeded.users.slice(0, 6),
+    sampleSessions: seeded.sessions.slice(0, 8),
+    specialKeys: seeded.specialKeys,
+    sampleKeysByType,
+    viewerFeatureCoverage,
+    seedEndpoint: '/api/debug/redis/demo-dataset'
+  };
+}
+
+/**
+ * Get all messages from Redis
+ */
+async function getMessages() {
+  const client = redis.getRedisClient();
+  const messages = [];
+
+  // Get all message keys using cluster-safe SCAN
+  const messageKeys = await redis.scanKeys('messages:*');
+
+  logger.debug({ keyCount: messageKeys.length }, 'Found message keys');
+
+  // Security: Limit iterations to prevent DoS
+  const limitedKeys = messageKeys.slice(0, MAX_MESSAGE_KEYS);
+  if (messageKeys.length > MAX_MESSAGE_KEYS) {
+    logger.warn({ total: messageKeys.length, limit: MAX_MESSAGE_KEYS }, 'Message keys exceed limit, truncating');
+  }
+
+  // Fetch messages from each key
+  for (const key of limitedKeys) {
+    const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+    const fullKey = keyPrefix ? `${keyPrefix}${key}` : key;
+    try {
+      // type() not in redis wrapper, use client directly with full key
+      const type = await client.type(fullKey);
+
+      if (type === 'list') {
+        const msgs = await redis.lrange(key, 0, -1);
+
+        // Extract sessionId from key (format: messages:{sessionId} or messages:{sessionId}:ready, etc.)
+        const keyParts = key.split(':');
+        const sessionId = keyParts[1]; // sessionId is second part
+
+        // Determine queue type from key
+        let queueType = 'general';
+        if (key.includes(':history')) {
+          queueType = 'history';
+        } else if (key.includes(':ready')) {
+          queueType = 'ready';
+        } else if (key.includes(':pending')) {
+          queueType = 'pending';
+        }
+
+        // Parse each message if it's a string
+        msgs.forEach(msg => {
+          // lrange returns already parsed objects from our redis wrapper
+          const parsedMsg = typeof msg === 'string' ? JSON.parse(msg) : msg;
+
+          messages.push({
+            ...parsedMsg,
+            sessionId: parsedMsg.sessionId || sessionId, // Use msg.sessionId if exists, otherwise extract from key
+            queueType,
+            redisKey: fullKey
+          });
+        });
+      } else if (type === 'zset') {
+        // Handle sorted sets (used for ready queue with timestamps)
+        // Use redis wrapper which handles prefix automatically
+        const msgs = await redis.zrange(key, 0, -1);
+
+        const keyParts = key.split(':');
+        const sessionId = keyParts[1];
+        const queueType = 'ready'; // Sorted sets are typically used for ready queue
+
+        // For sorted sets, values are always messageIds (not full objects)
+        // We need to fetch full messages from general history
+        const historyKey = `messages:${sessionId}`;
+        const historyMsgs = await redis.lrange(historyKey, 0, -1);
+        
+        for (const msgId of msgs) {
+          // All values in sorted sets are message IDs - lookup full message
+          if (typeof msgId === 'string') {
+            const fullMsg = historyMsgs.find(m => m.messageId === msgId);
+
+            if (fullMsg) {
+              messages.push({
+                ...fullMsg,
+                sessionId: fullMsg.sessionId || sessionId,
+                queueType,
+                redisKey: fullKey
+              });
+            } else {
+              // Message ID exists in ready queue but not in history (data inconsistency)
+              logger.debug({ 
+                msgId, 
+                sessionId, 
+                key 
+              }, 'Message ID in ready queue but not found in history');
+            }
+          }
+        }
+      }
+    } catch (error) {
+      logger.error({ 
+        error: error.message, 
+        stack: error.stack, 
+        key,
+        errorDetails: error 
+      }, 'Error fetching messages from key');
+    }
+  }
+
+  logger.debug({ totalMessages: messages.length }, 'Fetched all messages');
+
+  return messages;
+}
+
+/**
+ * Get all sessions from Redis
+ */
+async function getSessions() {
+  const client = redis.getRedisClient();
+  const sessions = [];
+
+  // Get all session keys (cluster-safe)
+  const sessionKeys = await redis.scanKeys('session:*');
+
+  logger.debug({ keyCount: sessionKeys.length }, 'Found session keys');
+
+  for (const key of sessionKeys) {
+    try {
+      const sessionData = await redis.hgetall(key);
+
+      if (sessionData && Object.keys(sessionData).length > 0) {
+        const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+        const fullKey = keyPrefix ? `${keyPrefix}${key}` : key;
+        sessions.push({
+          ...sessionData,
+          redisKey: fullKey
+        });
+      }
+    } catch (error) {
+      logger.error({ error, key }, 'Error fetching session from key');
+    }
+  }
+
+  logger.debug({ totalSessions: sessions.length }, 'Fetched all sessions');
+
+  return sessions;
+}
+
+/**
+ * Get all users from Redis
+ */
+async function getUsers() {
+  const client = redis.getRedisClient();
+  const users = [];
+
+  // Get all internal user profile keys (cluster-safe)
+  const userKeys = await redis.scanKeys('user:internal:*:profile');
+
+  logger.debug({ keyCount: userKeys.length }, 'Found user profile keys');
+
+  for (const key of userKeys) {
+    try {
+      const userData = await redis.hgetall(key);
+
+      if (userData && Object.keys(userData).length > 0) {
+        // Extract internal user ID from key
+        const internalUserId = key.split(':')[2];
+
+        // Get session ID
+        const sessionKey = `user:internal:${internalUserId}:session`;
+        const sessionId = await redis.get(sessionKey);
+
+        const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+        const fullKey = keyPrefix ? `${keyPrefix}${key}` : key;
+        users.push({
+          internalUserId,
+          sessionId,
+          ...userData,
+          redisKey: fullKey
+        });
+      }
+    } catch (error) {
+      logger.error({ error, key }, 'Error fetching user from key');
+    }
+  }
+
+  logger.debug({ totalUsers: users.length }, 'Fetched all users');
+
+  return users;
+}
+
+// Cluster-safe raw SCAN helper that accepts raw Redis patterns and returns full keys
+async function rawScanAll(pattern, count = 1000) {
+  const client = redis.getRedisClient();
+  const isCluster = typeof client.nodes === 'function';
+  if (!isCluster) {
+    const results = [];
+    let cursor = '0';
+    do {
+      const reply = await client.scan(cursor, 'MATCH', pattern, 'COUNT', count);
+      cursor = reply[0];
+      const batch = reply[1] || [];
+      if (batch.length) {
+        results.push(...batch);
+      }
+    } while (cursor !== '0');
+    return results;
+  }
+  const masters = client.nodes('master') || [];
+  const set = new Set();
+  for (const node of masters) {
+    let cursor = '0';
+    do {
+      const reply = await node.scan(cursor, 'MATCH', pattern, 'COUNT', count);
+      cursor = reply[0];
+      const batch = reply[1] || [];
+      for (const k of batch) {
+        set.add(k);
+      }
+    } while (cursor !== '0');
+  }
+  return Array.from(set);
+}
+
+/**
+ * Register debug routes
+ */
+function registerDebugRoutes(app, basePath = '') {
+  logger.debug({ basePath }, 'Registering debug routes');
+
+  // Apply authentication middleware to all debug routes
+  const auth = debugAuth();
+
+  // Get messages
+  app.get(`${basePath}/api/debug/redis/messages`, auth, async (req, res) => {
+    logger.debug('Debug messages endpoint called');
+    try {
+      const messages = await getMessages();
+      res.json({ success: true, data: messages, count: messages.length });
+    } catch (error) {
+      logger.error({ error }, 'Error in debug messages endpoint');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Get all sessions from Redis
+  app.get(`${basePath}/api/debug/redis/sessions`, auth, async (req, res) => {
+    try {
+      const sessions = await getSessions();
+      res.json({ success: true, data: sessions, count: sessions.length });
+    } catch (error) {
+      logger.error({ error }, 'Error in debug sessions endpoint');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Get specific session by sessionId
+  app.get(`${basePath}/api/debug/session/:sessionId`, auth, async (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const sessionData = await redis.hgetall(`session:${sessionId}`);
+
+      if (!sessionData || Object.keys(sessionData).length === 0) {
+        return res.status(404).json({ success: false, error: 'Session not found' });
+      }
+
+      res.json(sessionData);
+    } catch (error) {
+      logger.error({ error }, 'Error fetching session');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Get users
+  app.get(`${basePath}/api/debug/redis/users`, auth, async (req, res) => {
+    try {
+      const users = await getUsers();
+      res.json({ success: true, data: users, count: users.length });
+    } catch (error) {
+      logger.error({ error }, 'Error in debug users endpoint');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Get all Redis keys with type information (prefix-aware, cluster-safe)
+  app.get(`${basePath}/api/debug/redis/keys`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+      const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+      const fetchAll = req.query.all === 'true';
+
+      // Fetch all keys if requested, otherwise only prefixed keys
+      const pattern = fetchAll ? '*' : (keyPrefix ? `${keyPrefix}*` : '*');
+      const rawKeys = await rawScanAll(pattern);
+
+      const keys = await Promise.all(rawKeys.map(async (rawKey) => {
+        const type = await client.type(rawKey);
+        // Show full key with prefix for visibility
+        return { key: rawKey, type };
+      }));
+
+      const response = fetchAll
+        ? { success: true, allKeys: keys, count: keys.length, prefix: keyPrefix }
+        : { success: true, keys, count: keys.length, prefix: keyPrefix };
+
+      res.json(response);
+    } catch (error) {
+      logger.error({ error }, 'Error fetching Redis keys');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Get specific key data (prefix-aware)
+  app.get(`${basePath}/api/debug/redis/key/:key`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+
+      // Full key including prefix from URL
+      const redisKey = decodeURIComponent(req.params.key);
+
+      const type = await client.type(redisKey);
+      const ttl = await client.ttl(redisKey);
+
+      let value;
+
+      if (type === 'string') {
+        const raw = await client.get(redisKey);
+        try {
+          value = JSON.parse(raw);
+        } catch {
+          value = raw;
+        }
+      } else if (type === 'hash') {
+        const raw = await client.hgetall(redisKey);
+        value = {};
+        for (const [field, val] of Object.entries(raw)) {
+          try {
+            value[field] = JSON.parse(val);
+          } catch {
+            value[field] = val;
+          }
+        }
+      } else if (type === 'list') {
+        const raw = await client.lrange(redisKey, 0, -1);
+        value = raw.map(item => {
+          try {
+            return JSON.parse(item);
+          } catch {
+            return item;
+          }
+        });
+      } else if (type === 'zset') {
+        const members = await client.zrange(redisKey, 0, -1, 'WITHSCORES');
+        value = [];
+        for (let i = 0; i < members.length; i += 2) {
+          let member;
+          try {
+            member = JSON.parse(members[i]);
+          } catch {
+            member = members[i];
+          }
+          value.push({ member, score: parseFloat(members[i + 1]) });
+        }
+      } else if (type === 'set') {
+        const raw = await client.smembers(redisKey);
+        value = raw.map(item => {
+          try {
+            return JSON.parse(item);
+          } catch {
+            return item;
+          }
+        });
+      } else {
+        value = null;
+      }
+
+      res.json({ success: true, key: redisKey, type, ttl, value });
+    } catch (error) {
+      logger.error({ error, key: req.params.key }, 'Error fetching key data');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Export all keys with data in a single call (cluster-safe)
+  app.get(`${basePath}/api/debug/redis/export`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+      const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+
+      // Only fetch prefixed keys (or all if no prefix)
+      const pattern = keyPrefix ? `${keyPrefix}*` : '*';
+      const rawKeys = await rawScanAll(pattern);
+
+      const allData = {};
+      let successCount = 0;
+      let errorCount = 0;
+
+      for (const redisKey of rawKeys) {
+        try {
+          const type = await client.type(redisKey);
+          const ttl = await client.ttl(redisKey);
+          let value;
+
+          if (type === 'string') {
+            const raw = await client.get(redisKey);
+            try {
+              value = JSON.parse(raw);
+            } catch {
+              value = raw;
+            }
+          } else if (type === 'hash') {
+            const raw = await client.hgetall(redisKey);
+            value = {};
+            for (const [field, val] of Object.entries(raw)) {
+              try {
+                value[field] = JSON.parse(val);
+              } catch {
+                value[field] = val;
+              }
+            }
+          } else if (type === 'list') {
+            const raw = await client.lrange(redisKey, 0, -1);
+            value = raw.map(item => {
+              try {
+                return JSON.parse(item);
+              } catch {
+                return item;
+              }
+            });
+          } else if (type === 'zset') {
+            const members = await client.zrange(redisKey, 0, -1, 'WITHSCORES');
+            value = [];
+            for (let i = 0; i < members.length; i += 2) {
+              let member;
+              try {
+                member = JSON.parse(members[i]);
+              } catch {
+                member = members[i];
+              }
+              value.push({ member, score: parseFloat(members[i + 1]) });
+            }
+          } else if (type === 'set') {
+            const raw = await client.smembers(redisKey);
+            value = raw.map(item => {
+              try {
+                return JSON.parse(item);
+              } catch {
+                return item;
+              }
+            });
+          } else {
+            value = null;
+          }
+
+          allData[redisKey] = { type, ttl, value };
+          successCount++;
+        } catch (error) {
+          logger.error({ error, key: redisKey }, 'Error fetching key data for export');
+          errorCount++;
+        }
+      }
+
+      const exportData = {
+        metadata: {
+          exportedAt: new Date().toISOString(),
+          exportedBy: 'Redis Debug API',
+          totalKeys: rawKeys.length,
+          successfulKeys: successCount,
+          failedKeys: errorCount,
+          prefix: keyPrefix
+        },
+        keys: allData
+      };
+
+      res.json({ success: true, data: exportData });
+    } catch (error) {
+      logger.error({ error }, 'Error exporting Redis data');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Seed realistic demo dataset for Redis Viewer validation.
+  app.post(`${basePath}/api/debug/redis/demo-dataset`, auth, async (req, res) => {
+    try {
+      const result = await createDemoDataset(req.body || {});
+      logger.info({ result }, 'Redis demo dataset generated');
+      res.json({
+        success: true,
+        message: 'Redis demo dataset generated successfully',
+        data: result
+      });
+    } catch (error) {
+      logger.error({ error }, 'Error generating Redis demo dataset');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Delete specific key (prefix-aware)
+  app.delete(`${basePath}/api/debug/redis/key/:key`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+
+      // Full key including prefix from URL
+      const redisKey = decodeURIComponent(req.params.key);
+
+      await client.del(redisKey);
+      logger.info({ redisKey }, 'Deleted Redis key');
+
+      res.json({ success: true, message: 'Key deleted successfully' });
+    } catch (error) {
+      logger.error({ error, key: req.params.key }, 'Error deleting key');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Update specific key (prefix-aware) - for editing provdata in stage/local
+  app.put(`${basePath}/api/debug/redis/key/:key`, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+      const { type, value } = req.body;
+
+      // Full key including prefix from URL
+      const redisKey = decodeURIComponent(req.params.key);
+
+      // Safety check - only allow editing provdata keys
+      if (!redisKey.toLowerCase().includes('provdata')) {
+        return res.status(403).json({
+          success: false,
+          error: 'Only provdata keys can be edited for testing purposes'
+        });
+      }
+
+      logger.info({ redisKey, type }, 'Updating Redis key (provdata)');
+
+      // Get current TTL to preserve it
+      const currentTTL = await client.ttl(redisKey);
+
+      if (type === 'string') {
+        // Store as string (stringify if object)
+        const valueToStore =
+          typeof value === 'object' ? JSON.stringify(value) : value;
+        await client.set(redisKey, valueToStore);
+      } else if (type === 'hash') {
+        // Delete existing hash and set new values
+        await client.del(redisKey);
+        const fields = {};
+        for (const [field, val] of Object.entries(value)) {
+          // Stringify objects, keep strings as-is
+          fields[field] = typeof val === 'object' ? JSON.stringify(val) : val;
+        }
+        await client.hset(redisKey, fields);
+      } else {
+        return res.status(400).json({
+          success: false,
+          error: `Editing not supported for type: ${type}. Only hash and string types can be edited.`
+        });
+      }
+
+      // Restore TTL if it existed (and wasn't -1 for no expiry or -2 for doesn't exist)
+      if (currentTTL > 0) {
+        await client.expire(redisKey, currentTTL);
+        logger.info(
+          { redisKey, ttl: currentTTL },
+          'Restored TTL after update'
+        );
+      }
+
+      logger.info({ redisKey }, 'Successfully updated Redis key');
+      res.json({ success: true, message: 'Key updated successfully', key: redisKey });
+    } catch (error) {
+      logger.error(
+        { error, key: req.params.key, body: req.body },
+        'Error updating key'
+      );
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Cleanup stale assist:evt:* deduplication keys (SCAN + EXPIRE, cluster-safe)
+  app.delete(`${basePath}/api/debug/redis/cleanup/assist-events`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+      const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+      const dryRun = req.query.dryRun === 'true';
+      const batchSize = Math.min(parseInt(req.query.batchSize) || 100, 500);
+      const ttl = Math.min(parseInt(req.query.ttl) || 300, 3600);
+
+      const pattern = keyPrefix ? `${keyPrefix}assist:evt:*` : 'assist:evt:*';
+
+      logger.info({ pattern, dryRun, batchSize, ttl }, 'Starting assist:evt cleanup');
+
+      // SCAN is non-blocking and cluster-safe
+      const keys = await rawScanAll(pattern);
+
+      // Check how many already have TTL vs immortal
+      let withTtl = 0;
+      let withoutTtl = 0;
+      const sampleSize = Math.min(keys.length, 50);
+      for (let i = 0; i < sampleSize; i++) {
+        const keyTtl = await client.ttl(keys[i]);
+        if (keyTtl > 0) { withTtl++; } else { withoutTtl++; }
+      }
+
+      if (dryRun) {
+        logger.info({ count: keys.length, dryRun: true, withTtl, withoutTtl, sampleSize }, 'Assist event cleanup dry run');
+        return res.json({
+          success: true,
+          dryRun: true,
+          totalKeys: keys.length,
+          sample: { checked: sampleSize, withTtl, withoutTtl },
+          message: `Found ${keys.length} assist:evt:* keys. ${withoutTtl}/${sampleSize} sampled have no TTL. Set dryRun=false to apply ${ttl}s TTL.`
+        });
+      }
+
+      let updatedCount = 0;
+      let errorCount = 0;
+
+      // EXPIRE is a single-key command — no CROSSSLOT issues in Redis Cluster.
+      // Process in batches with Promise.allSettled for concurrency.
+      for (let i = 0; i < keys.length; i += batchSize) {
+        const batch = keys.slice(i, i + batchSize);
+        const results = await Promise.allSettled(
+          batch.map(key => client.expire(key, ttl))
+        );
+        for (const r of results) {
+          if (r.status === 'fulfilled' && r.value === 1) {
+            updatedCount++;
+          } else if (r.status === 'rejected') {
+            errorCount++;
+          }
+        }
+      }
+
+      if (errorCount > 0) {
+        logger.warn({ errorCount, totalFound: keys.length }, 'Some keys failed to set TTL');
+      }
+
+      logger.info({ totalFound: keys.length, updated: updatedCount, ttl, batchSize }, 'Assist event cleanup completed');
+
+      res.json({
+        success: true,
+        dryRun: false,
+        totalFound: keys.length,
+        updated: updatedCount,
+        errors: errorCount,
+        ttlSeconds: ttl,
+        message: `Set ${ttl}s TTL on ${updatedCount} assist:evt:* keys — Redis will auto-expire them`
+      });
+    } catch (error) {
+      logger.error({ error }, 'Error during assist:evt cleanup');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  // Clear Redis data (prefix-aware, preserve specific patterns) - cluster-safe
+  app.post(`${basePath}/api/debug/redis/clear`, auth, async (req, res) => {
+    try {
+      const client = redis.getRedisClient();
+      const keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+      const { preservePatterns = [] } = req.body;
+
+      logger.info({ preservePatterns, keyPrefix }, 'Starting Redis clear operation');
+
+      // Only get keys with our prefix
+      const pattern = keyPrefix ? `${keyPrefix}*` : '*';
+      const allKeys = await rawScanAll(pattern);
+
+      // Filter out keys to preserve (patterns already include prefix)
+      const keysToPreserve = new Set();
+      for (const fullPattern of preservePatterns) {
+        const matchingKeys = await rawScanAll(fullPattern);
+        matchingKeys.forEach(key => keysToPreserve.add(key));
+      }
+
+      // Delete keys that are not in preserve set
+      const keysToDelete = allKeys.filter(key => !keysToPreserve.has(key));
+
+      let deletedCount = 0;
+      if (keysToDelete.length > 0) {
+        deletedCount = await client.del(...keysToDelete);
+      }
+
+      logger.info({
+        total: allKeys.length,
+        deleted: deletedCount,
+        preserved: keysToPreserve.size,
+        prefix: keyPrefix
+      }, 'Redis clear operation completed');
+
+      res.json({
+        success: true,
+        deleted: deletedCount,
+        preserved: keysToPreserve.size,
+        total: allKeys.length,
+        prefix: keyPrefix
+      });
+    } catch (error) {
+      logger.error({ error }, 'Error clearing Redis');
+      res.status(500).json({ success: false, error: error.message });
+    }
+  });
+
+  logger.debug({
+    routes: [
+      `${basePath}/api/debug/redis/messages`,
+      `${basePath}/api/debug/redis/sessions`,
+      `${basePath}/api/debug/redis/users`,
+      `${basePath}/api/debug/redis/keys`,
+      `${basePath}/api/debug/redis/key/:key`,
+      `${basePath}/api/debug/redis/demo-dataset`,
+      `${basePath}/api/debug/redis/cleanup/assist-events`,
+      `${basePath}/api/debug/redis/clear`
+    ]
+  }, 'Debug routes registered');
+}
+
+module.exports = {
+  registerDebugRoutes,
+  getMessages,
+  getSessions,
+  getUsers
+};

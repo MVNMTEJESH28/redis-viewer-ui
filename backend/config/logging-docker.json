@@ -1,0 +1,31 @@
+{
+  "level": "info",
+  "format": "json",
+  "outputs": {
+    "stdout": {
+      "enabled": true,
+      "format": "json"
+    },
+    "file": {
+      "enabled": true,
+      "path": "/app/logs/messaging-lite.log",
+      "maxSize": "200m",
+      "maxFiles": 10,
+      "frequency": "daily",
+      "dateFormat": "yyyy-MM-dd",
+      "removeOtherLogFiles": true
+    }
+  },
+  "categories": {
+    "NG-SRVR": { "level": "info", "enabled": true },
+    "NG-WRKR": { "level": "info", "enabled": true },
+    "NG-NTFS": { "level": "info", "enabled": true },
+    "NG-ABCH": { "level": "debug", "enabled": true },
+    "NG-SMSH": { "level": "debug", "enabled": true },
+    "NG-STDH": { "level": "debug", "enabled": true },
+    "NG-ASTH": { "level": "info", "enabled": true },
+    "NG-FLDR": { "level": "info", "enabled": true },
+    "NG-GC": { "level": "info", "enabled": false },
+    "NG-ANA": { "level": "info", "enabled": false }
+  }
+}

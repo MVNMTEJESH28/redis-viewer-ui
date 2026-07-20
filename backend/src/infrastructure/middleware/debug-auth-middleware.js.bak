@@ -1,0 +1,276 @@
+/**
+ * Debug API Authentication Middleware
+ * Validates x-debug-key header against configured DEBUG_API_KEY
+ *
+ * Security Features:
+ * - Mandatory API key validation (no bypass)
+ * - Key strength validation (minimum 32 chars)
+ * - Rate limiting per IP
+ * - Audit logging of all access attempts
+ * - Optional IP whitelist
+ */
+
+const { createLogger } = require('../../shared/legacy/logger');
+const { loadConfig } = require('../config/config-loader');
+const { HTTP_STATUS, ERROR_CODES } = require('../../shared/constants/constants');
+
+const logger = createLogger({ name: 'debug-auth' });
+const config = loadConfig();
+
+// Rate limiting state (per IP)
+const rateLimitMap = new Map();
+const env = process.env.NODE_ENV || 'development';
+const defaultRateLimitMax = (env === 'development' || env === 'local') ? 1000 : 60;
+const RATE_LIMIT_WINDOW = parseInt(process.env.DEBUG_RATE_LIMIT_WINDOW_MS, 10) || 60000; // 1 minute
+const RATE_LIMIT_MAX_ATTEMPTS = parseInt(process.env.DEBUG_RATE_LIMIT_MAX_ATTEMPTS, 10) || defaultRateLimitMax;
+
+// IP Whitelist (empty = allow all, populate to restrict)
+const IP_WHITELIST = (process.env.DEBUG_IP_WHITELIST || '').split(',').filter(Boolean);
+
+/**
+ * Validate startup configuration
+ * Call this during application startup to fail fast if misconfigured
+ */
+function validateDebugAuthConfig() {
+  const key = config.security?.debugApiKey;
+  const env = process.env.NODE_ENV || 'development';
+
+  if (!key || key === 'change-me-in-production') {
+    const message = `CRITICAL: DEBUG_API_KEY not configured for ${env} environment!`;
+    logger.error({ env, hasKey: !!key }, message);
+
+    if (env === 'production' || env === 'stage') {
+      throw new Error(`${message} Debug endpoints will be DISABLED for security.`);
+    }
+
+    logger.warn({ env }, 'DEBUG_API_KEY not set - debug endpoints will reject all requests');
+    return false;
+  }
+
+  // Validate key strength
+  if (key.length < 32) {
+    throw new Error(`DEBUG_API_KEY too short (${key.length} chars). Must be at least 32 characters for security.`);
+  }
+
+  logger.info({
+    env,
+    keyLength: key.length,
+    ipWhitelistEnabled: IP_WHITELIST.length > 0,
+    whitelistedIPs: IP_WHITELIST.length
+  }, 'Debug authentication configured successfully');
+
+  return true;
+}
+
+/**
+ * Check rate limiting for IP
+ */
+function checkRateLimit(ip) {
+  const now = Date.now();
+  const ipData = rateLimitMap.get(ip);
+
+  if (!ipData) {
+    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW });
+    return true;
+  }
+
+  // Reset window if expired
+  if (now > ipData.resetAt) {
+    rateLimitMap.set(ip, { count: 1, resetAt: now + RATE_LIMIT_WINDOW });
+    return true;
+  }
+
+  // Increment count
+  ipData.count++;
+
+  if (ipData.count > RATE_LIMIT_MAX_ATTEMPTS) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Clean up old rate limit entries (run periodically)
+ */
+function cleanupRateLimitMap() {
+  const now = Date.now();
+  for (const [ip, data] of rateLimitMap.entries()) {
+    if (now > data.resetAt) {
+      rateLimitMap.delete(ip);
+    }
+  }
+}
+
+// Cleanup rate limit map every 5 minutes
+setInterval(cleanupRateLimitMap, 5 * 60 * 1000);
+
+/**
+ * Validate debug API key from request header
+ * Supports x-debug-key header or Authorization: Bearer <key>
+ *
+ * @param {Object} req - Express request object
+ * @param {Object} res - Express response object
+ * @param {Function} next - Express next middleware function
+ */
+function validateDebugApiKey(req, res, next) {
+  const clientIp = req.ip || req.connection.remoteAddress;
+  const userAgent = req.headers['user-agent'] || 'unknown';
+  const path = req.path;
+  const method = req.method;
+
+  // Audit log all access attempts
+  const auditLog = {
+    timestamp: new Date().toISOString(),
+    ip: clientIp,
+    method,
+    path,
+    userAgent,
+    authenticated: false
+  };
+
+  const expectedKey = config.security?.debugApiKey;
+  const env = process.env.NODE_ENV || 'development';
+
+  // SECURITY: If no key is configured, behavior depends on environment
+  if (!expectedKey || expectedKey === 'change-me-in-production') {
+    // In local/dev: Allow access without key for convenience (with warning)
+    if (env === 'development' || env === 'local') {
+      logger.warn({
+        ...auditLog,
+        reason: 'no_key_configured',
+        env,
+        message: 'DEBUG_API_KEY not configured - allowing access in dev/local ONLY'
+      }, 'Debug endpoint accessed without configured API key (dev mode)');
+
+      auditLog.authenticated = true;
+      return next(); // Allow access in dev/local
+    }
+
+    // In stage/prod: BLOCK ALL ACCESS
+    logger.error({
+      ...auditLog,
+      reason: 'no_key_configured',
+      env,
+      message: 'DEBUG_API_KEY not configured - BLOCKING ACCESS'
+    }, 'SECURITY: Debug endpoint accessed without configured API key');
+
+    return res.status(HTTP_STATUS.SERVICE_UNAVAILABLE).json({
+      success: false,
+      error: 'Debug endpoints are not available. Contact system administrator.',
+      code: ERROR_CODES.SERVICE_UNAVAILABLE
+    });
+  }
+
+  // SECURITY: IP Whitelist check (if configured)
+  if (IP_WHITELIST.length > 0 && !IP_WHITELIST.includes(clientIp)) {
+    logger.warn({
+      ...auditLog,
+      reason: 'ip_not_whitelisted',
+      whitelistedIPs: IP_WHITELIST
+    }, 'SECURITY: Debug endpoint accessed from non-whitelisted IP');
+
+    return res.status(HTTP_STATUS.FORBIDDEN).json({
+      success: false,
+      error: 'Access denied. IP not whitelisted.',
+      code: ERROR_CODES.FORBIDDEN
+    });
+  }
+
+  // SECURITY: Rate limiting check
+  if (!checkRateLimit(clientIp)) {
+    logger.warn({
+      ...auditLog,
+      reason: 'rate_limit_exceeded',
+      limit: RATE_LIMIT_MAX_ATTEMPTS,
+      window: RATE_LIMIT_WINDOW
+    }, 'SECURITY: Debug endpoint rate limit exceeded');
+
+    return res.status(HTTP_STATUS.TOO_MANY_REQUESTS).json({
+      success: false,
+      error: `Too many requests. Maximum ${RATE_LIMIT_MAX_ATTEMPTS} attempts per minute.`,
+      code: ERROR_CODES.TOO_MANY_REQUESTS
+    });
+  }
+
+  // Extract API key from headers
+  let providedKey = req.headers['x-debug-key'];
+
+  // Also check Authorization header: Bearer <key>
+  if (!providedKey && req.headers.authorization) {
+    const authMatch = req.headers.authorization.match(/^Bearer\s+(.+)$/i);
+    if (authMatch) {
+      providedKey = authMatch[1];
+    }
+  }
+
+  // SECURITY: No key provided
+  if (!providedKey) {
+    logger.warn({
+      ...auditLog,
+      reason: 'no_key_provided'
+    }, 'SECURITY: Debug endpoint accessed without API key');
+
+    return res.status(HTTP_STATUS.UNAUTHORIZED).json({
+      success: false,
+      error: 'Debug API key required. Provide x-debug-key header or Authorization: Bearer <key>',
+      code: ERROR_CODES.UNAUTHORIZED
+    });
+  }
+
+  // SECURITY: Validate key (constant-time comparison to prevent timing attacks)
+  const isValid = constantTimeCompare(providedKey, expectedKey);
+
+  if (!isValid) {
+    logger.warn({
+      ...auditLog,
+      reason: 'invalid_key',
+      keyPrefix: providedKey.substring(0, 8) + '***'
+    }, 'SECURITY: Invalid debug API key provided');
+
+    return res.status(HTTP_STATUS.FORBIDDEN).json({
+      success: false,
+      error: 'Invalid debug API key',
+      code: ERROR_CODES.FORBIDDEN
+    });
+  }
+
+  // Valid key - allow access and audit log
+  auditLog.authenticated = true;
+  logger.info(auditLog, 'AUDIT: Debug endpoint access granted');
+
+  next();
+}
+
+/**
+ * Constant-time string comparison to prevent timing attacks
+ */
+function constantTimeCompare(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') {
+    return false;
+  }
+
+  if (a.length !== b.length) {
+    return false;
+  }
+
+  let result = 0;
+  for (let i = 0; i < a.length; i++) {
+    result |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+
+  return result === 0;
+}
+
+/**
+ * Create debug auth middleware for route registration
+ * Usage: app.get('/api/debug/redis/messages', debugAuth(), handler)
+ */
+function debugAuth() {
+  return validateDebugApiKey;
+}
+
+module.exports = {
+  debugAuth,
+  validateDebugAuthConfig
+};

@@ -1,0 +1,631 @@
+/**
+ * Redis client for messaging-lite
+ */
+
+const Redis = require('ioredis');
+const { createLogger } = require('../../shared/legacy/logger');
+const { TTL, TIMEOUTS } = require('../../shared/constants/constants');
+
+const logger = createLogger({ name: 'redis' });
+
+let redisClient = null;
+let redisSubscriber = null;
+const waitersBySession = new Map();
+let keyPrefix = '';
+
+/**
+ * Initialize Redis connection
+ */
+async function initializeRedis() {
+  const redisMode = process.env.REDIS_MODE || 'standalone';
+  keyPrefix = process.env.REDIS_KEY_PREFIX || '';
+
+  logger.info({ redisMode, keyPrefix }, 'Initializing Redis connection');
+
+  if (redisMode === 'cluster') {
+    redisClient = await initializeClusterRedis();
+  } else {
+    redisClient = await initializeStandaloneRedis();
+  }
+
+  redisClient.on('connect', () => {
+    logger.info({ mode: redisMode }, 'Redis connected successfully');
+  });
+
+  redisClient.on('error', (err) => {
+    logger.error({ err }, 'Redis error');
+  });
+
+  redisClient.on('close', () => {
+    logger.warn('Redis connection closed');
+  });
+
+  // Test connection
+  try {
+    await redisClient.ping();
+    logger.info({ mode: redisMode }, 'Redis ping successful');
+  } catch (error) {
+    logger.error({ error }, 'Redis ping failed');
+    throw error;
+  }
+
+  return redisClient;
+}
+
+/**
+ * Initialize standalone Redis (for local development)
+ */
+async function initializeStandaloneRedis() {
+  const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
+  const redisPassword = process.env.REDIS_PASSWORD;
+
+  logger.info({ redisUrl, hasPassword: !!redisPassword }, 'Initializing standalone Redis');
+
+  const options = {
+    commandTimeout: TIMEOUTS.REDIS_OPERATION,
+    retryStrategy(times) {
+      const delay = Math.min(times * 50, 2000);
+      logger.warn({ attempt: times, delay }, 'Retrying Redis connection');
+      return delay;
+    },
+    reconnectOnError(err) {
+      logger.error({ err }, 'Redis connection error');
+      return true;
+    }
+  };
+
+  if (redisPassword) {
+    options.password = redisPassword;
+  }
+
+  return new Redis(redisUrl, options);
+}
+
+/**
+ * Initialize cluster Redis (for staging/production)
+ */
+async function initializeClusterRedis() {
+  const nodes = [
+    {
+      host: process.env.REDIS_PRIMARY_HOST,
+      port: parseInt(process.env.REDIS_PRIMARY_PORT, 10) || 6379
+    },
+    {
+      host: process.env.REDIS_SECONDARY_HOST,
+      port: parseInt(process.env.REDIS_SECONDARY_PORT, 10) || 6379
+    },
+    {
+      host: process.env.REDIS_STANDBY_HOST,
+      port: parseInt(process.env.REDIS_STANDBY_PORT, 10) || 6379
+    }
+  ];
+
+  const redisPassword = process.env.REDIS_PASSWORD;
+  const redisTls = process.env.REDIS_TLS_ENABLED === 'true';
+
+  logger.info({
+    nodes: nodes.map(n => `${n.host}:${n.port}`),
+    hasPassword: !!redisPassword,
+    tls: redisTls
+  }, 'Initializing cluster Redis');
+
+  const options = {
+    redisOptions: {
+      password: redisPassword,
+      tls: redisTls ? {} : undefined,
+      connectTimeout: parseInt(process.env.REDIS_CONNECT_TIMEOUT, 10) || 10000,
+      commandTimeout: TIMEOUTS.REDIS_OPERATION
+    },
+    maxRetriesPerRequest: parseInt(process.env.REDIS_MAX_RETRIES, 10) || 3,
+    retryDelayOnFailover: parseInt(process.env.REDIS_RETRY_DELAY, 10) || 1000,
+    enableReadyCheck: true,
+    enableOfflineQueue: true,
+    scaleReads: 'slave', // Distribute reads to replicas to reduce master load
+    slotsRefreshTimeout: 2000,
+    clusterRetryStrategy: (times) => {
+      const delay = Math.min(times * 100, 2000);
+      logger.warn({ attempt: times, delay }, 'Redis cluster retry');
+      return delay;
+    }
+  };
+
+  return new Redis.Cluster(nodes, options);
+}
+
+/**
+ * Ensure shared Pub/Sub subscriber is connected and subscribed to message:ready
+ */
+async function ensureSubscriber() {
+  if (redisSubscriber) {
+    return redisSubscriber;
+  }
+
+  const redisMode = process.env.REDIS_MODE || 'standalone';
+
+  // Create subscriber based on mode
+  if (redisMode === 'cluster') {
+    // In cluster mode, use duplicate() to create a new connection from the cluster client
+    const base = getRedisClient();
+    redisSubscriber = base.duplicate();
+  } else {
+    // In standalone mode, create a new connection
+    const base = getRedisClient();
+    redisSubscriber = new Redis(base.options);
+  }
+
+  redisSubscriber.on('connect', () => {
+    logger.info({ mode: redisMode }, 'Redis subscriber connected');
+  });
+  redisSubscriber.on('error', (err) => {
+    logger.error({ err }, 'Redis subscriber error');
+  });
+  redisSubscriber.on('close', () => {
+    logger.warn('Redis subscriber connection closed');
+  });
+
+  await redisSubscriber.subscribe(addPrefix('message:ready'));
+  redisSubscriber.on('message', (_channel, message) => {
+    try {
+      const payload = JSON.parse(message);
+      const sessId = payload && payload.sessionId;
+      if (!sessId) {
+        return;
+      }
+      const waiters = waitersBySession.get(sessId);
+      if (waiters && waiters.length) {
+        waitersBySession.delete(sessId);
+        for (const fn of waiters) {
+          try {
+            fn(true);
+          } catch {}
+        }
+      }
+    } catch (error) {
+      logger.warn({ error: error.message }, 'Failed to parse subscriber message');
+    }
+  });
+  return redisSubscriber;
+}
+
+/**
+ * Wait for a single message:ready wake for given sessionId.
+ * Resolves true if wake received before timeout, else false.
+ */
+async function waitForMessageReady(sessionId, timeoutMs = 20000) {
+  await ensureSubscriber();
+  return await new Promise((resolve) => {
+    const list = waitersBySession.get(sessionId) || [];
+    const timer = setTimeout(() => {
+      const current = waitersBySession.get(sessionId);
+      if (current) {
+        waitersBySession.set(sessionId, current.filter(fn => fn !== wrappedResolve));
+        if ((waitersBySession.get(sessionId) || []).length === 0) {
+          waitersBySession.delete(sessionId);
+        }
+      }
+      resolve(false);
+    }, Math.max(1, timeoutMs));
+
+    const wrappedResolve = (val) => {
+      clearTimeout(timer);
+      resolve(val);
+    };
+
+    list.push(wrappedResolve);
+    waitersBySession.set(sessionId, list);
+  });
+}
+
+/**
+ * Get Redis client instance
+ */
+function getRedisClient() {
+  if (!redisClient) {
+    throw new Error('Redis client not initialized. Call initializeRedis() first.');
+  }
+  return redisClient;
+}
+
+/**
+ * Add prefix to Redis key
+ * @param {string} key - The key to prefix
+ * @returns {string} Prefixed key
+ */
+function addPrefix(key) {
+  return keyPrefix ? `${keyPrefix}${key}` : key;
+}
+
+/**
+ * Remove prefix from Redis key (for pattern matching results)
+ * @param {string} key - The prefixed key
+ * @returns {string} Key without prefix
+ */
+function removePrefix(key) {
+  if (keyPrefix && key.startsWith(keyPrefix)) {
+    return key.substring(keyPrefix.length);
+  }
+  return key;
+}
+
+/**
+ * Close Redis connection
+ */
+async function closeRedis() {
+  if (redisClient) {
+    await redisClient.quit();
+    redisClient = null;
+    logger.info('Redis connection closed');
+  }
+}
+
+/**
+ * Set key value
+ */
+async function set(key, value) {
+  const client = getRedisClient();
+  const serialized = typeof value === 'object' ? JSON.stringify(value) : value;
+  return await client.set(addPrefix(key), serialized);
+}
+
+/**
+ * Set key with TTL
+ */
+async function setWithTTL(key, value, ttl = TTL.SESSION) {
+  const client = getRedisClient();
+  const serialized = typeof value === 'object' ? JSON.stringify(value) : value;
+  await client.setex(addPrefix(key), ttl, serialized);
+}
+
+/**
+ * Get key value
+ */
+async function get(key) {
+  const client = getRedisClient();
+  const prefixedKey = addPrefix(key);
+  // Log the DB number and key being queried
+  const dbNumber = client.options && typeof client.options.db !== 'undefined' ? client.options.db : 0;
+  logger.debug({ dbNumber, key, prefixedKey }, 'Redis GET operation');
+
+  const value = await client.get(prefixedKey);
+
+  if (!value) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    return value;
+  }
+}
+
+/**
+ * Delete key
+ */
+async function del(key) {
+  const client = getRedisClient();
+  return await client.del(addPrefix(key));
+}
+
+/**
+ * Set hash field
+ */
+async function hset(key, field, value) {
+  const client = getRedisClient();
+  const serialized = typeof value === 'object' ? JSON.stringify(value) : value;
+  return await client.hset(addPrefix(key), field, serialized);
+}
+
+/**
+ * Set multiple hash fields
+ */
+async function hmset(key, object) {
+  const client = getRedisClient();
+  const serialized = {};
+  for (const [field, value] of Object.entries(object)) {
+    serialized[field] = typeof value === 'object' ? JSON.stringify(value) : value;
+  }
+  return await client.hmset(addPrefix(key), serialized);
+}
+
+/**
+ * Get hash field
+ */
+async function hget(key, field) {
+  const client = getRedisClient();
+  const value = await client.hget(addPrefix(key), field);
+
+  if (!value) {
+    return null;
+  }
+
+  try {
+    return JSON.parse(value);
+  } catch (error) {
+    return value;
+  }
+}
+
+/**
+ * Get all hash fields
+ */
+async function hgetall(key) {
+  const client = getRedisClient();
+  const hash = await client.hgetall(addPrefix(key));
+
+  if (!hash || Object.keys(hash).length === 0) {
+    return null;
+  }
+
+  // Try to parse JSON values
+  const parsed = {};
+  for (const [field, value] of Object.entries(hash)) {
+    try {
+      parsed[field] = JSON.parse(value);
+    } catch (error) {
+      parsed[field] = value;
+    }
+  }
+
+  return parsed;
+}
+
+/**
+ * Delete hash field
+ */
+async function hdel(key, field) {
+  const client = getRedisClient();
+  return await client.hdel(addPrefix(key), field);
+}
+
+/**
+ * Push to list (right)
+ */
+async function rpush(key, value) {
+  const client = getRedisClient();
+  const serialized = typeof value === 'object' ? JSON.stringify(value) : value;
+  return await client.rpush(addPrefix(key), serialized);
+}
+
+/**
+ * Get list range
+ */
+async function lrange(key, start = 0, stop = -1) {
+  const client = getRedisClient();
+  const values = await client.lrange(addPrefix(key), start, stop);
+
+  return values.map(value => {
+    try {
+      return JSON.parse(value);
+    } catch (error) {
+      return value;
+    }
+  });
+}
+
+/**
+ * Get list length
+ */
+async function llen(key) {
+  const client = getRedisClient();
+  return await client.llen(addPrefix(key));
+}
+
+/**
+ * Set expiration on key
+ */
+async function expire(key, ttl) {
+  const client = getRedisClient();
+  return await client.expire(addPrefix(key), ttl);
+}
+
+/**
+ * Check if key exists
+ */
+async function exists(key) {
+  const client = getRedisClient();
+  const result = await client.exists(addPrefix(key));
+  return result === 1;
+}
+
+/**
+ * Get TTL (time to live) for a key in seconds
+ * @param {string} key - The key
+ * @returns {Promise<number>} TTL in seconds, -1 if no expiry, -2 if key doesn't exist
+ */
+async function ttl(key) {
+  const client = getRedisClient();
+  return await client.ttl(addPrefix(key));
+}
+
+/**
+ * Get keys matching pattern
+ */
+async function keys(pattern) {
+  logger.warn({ pattern }, 'WARNING: REDIS KEYS called. See if the code flow should be modified.');
+  const client = getRedisClient();
+  const prefixedPattern = addPrefix(pattern);
+  const results = await client.keys(prefixedPattern);
+  // Remove prefix from results to maintain backward compatibility
+  return results.map(key => removePrefix(key));
+}
+// Cluster-safe SCAN with MATCH that aggregates keys across masters
+async function scanKeys(pattern, count = 1000) {
+  logger.warn({ pattern, count }, 'WARNING: scanKeys called. See if the code flow should be modified.');
+  const c = getRedisClient();
+  const prefixedPattern = addPrefix(pattern);
+  const isClusterClient = typeof c.nodes === 'function';
+
+  // Standalone Redis: single-node SCAN
+  if (!isClusterClient) {
+    const results = [];
+    let cursor = '0';
+    do {
+      const reply = await c.scan(cursor, 'MATCH', prefixedPattern, 'COUNT', count);
+      cursor = reply[0];
+      const batch = reply[1] || [];
+      if (batch.length) {
+        results.push(...batch);
+      }
+    } while (cursor !== '0');
+    return results.map(k => removePrefix(k));
+  }
+
+  // Cluster: iterate masters and SCAN each
+  const nodes = c.nodes('master') || [];
+  const allKeys = new Set();
+  for (const node of nodes) {
+    let cursor = '0';
+    do {
+      const reply = await node.scan(cursor, 'MATCH', prefixedPattern, 'COUNT', count);
+      cursor = reply[0];
+      const batch = reply[1] || [];
+      for (const k of batch) {
+        allKeys.add(k);
+      }
+    } while (cursor !== '0');
+  }
+  return Array.from(allKeys).map(k => removePrefix(k));
+}
+
+
+/**
+ * Add member to set
+ */
+async function sadd(key, member) {
+  const client = getRedisClient();
+  return await client.sadd(addPrefix(key), member);
+}
+
+/**
+ * Check if member exists in set (O(1) lookup)
+ */
+async function sismember(key, member) {
+  const client = getRedisClient();
+  const result = await client.sismember(addPrefix(key), member);
+  return result === 1;
+}
+
+/**
+ * Remove member from set
+ */
+async function srem(key, member) {
+  const client = getRedisClient();
+  return await client.srem(addPrefix(key), member);
+}
+
+/**
+ * Get all set members
+ */
+async function smembers(key) {
+  const client = getRedisClient();
+  return await client.smembers(addPrefix(key));
+}
+
+/**
+ * Add member to sorted set with score
+ */
+async function zadd(key, score, member) {
+  const client = getRedisClient();
+  return await client.zadd(addPrefix(key), score, member);
+}
+
+/**
+ * Get sorted set cardinality (count)
+ */
+async function zcard(key) {
+  const client = getRedisClient();
+  return await client.zcard(addPrefix(key));
+}
+
+/**
+ * Get sorted set members by score range
+ */
+async function zrangebyscore(key, min, max) {
+  const client = getRedisClient();
+  return await client.zrangebyscore(addPrefix(key), min, max);
+}
+
+/**
+ * Get sorted set members by index range
+ */
+async function zrange(key, start, stop) {
+  const client = getRedisClient();
+  return await client.zrange(addPrefix(key), start, stop);
+}
+
+/**
+ * Remove member from sorted set
+ */
+async function zrem(key, member) {
+  const client = getRedisClient();
+  return await client.zrem(addPrefix(key), member);
+}
+
+/**
+ * Remove element from list
+ */
+async function lrem(key, count, element) {
+  const client = getRedisClient();
+  const serialized = typeof element === 'object' ? JSON.stringify(element) : element;
+  return await client.lrem(addPrefix(key), count, serialized);
+}
+
+/**
+ * Health check
+ */
+async function healthCheck() {
+  try {
+    const client = getRedisClient();
+    await client.ping();
+    return { healthy: true };
+  } catch (error) {
+    logger.error({ error }, 'Redis health check failed');
+    return { healthy: false, error: error.message };
+  }
+}
+
+/**
+ * Publish message to Redis pub/sub channel
+ */
+async function publish(channel, message) {
+  const client = getRedisClient();
+  return await client.publish(addPrefix(channel), message);
+}
+
+module.exports = {
+  initializeRedis,
+  getRedisClient,
+  closeRedis,
+  ensureSubscriber,
+  set,
+  setWithTTL,
+  get,
+  del,
+  hset,
+  hmset,
+  hget,
+  hgetall,
+  hdel,
+  rpush,
+  lrange,
+  llen,
+  lrem,
+  expire,
+  exists,
+  ttl,
+  keys,
+  scanKeys,
+  sadd,
+  sismember,
+  srem,
+  smembers,
+  zadd,
+  zcard,
+  zrangebyscore,
+  zrange,
+  zrem,
+  healthCheck,
+  publish,
+  waitForMessageReady
+};

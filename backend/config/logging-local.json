@@ -1,0 +1,31 @@
+{
+  "level": "debug",
+  "format": "pretty",
+  "outputs": {
+    "stdout": {
+      "enabled": true,
+      "format": "pretty"
+    },
+    "file": {
+      "enabled": true,
+      "path": "logs/messaging-lite.log",
+      "maxSize": "2m",
+      "maxFiles": 3,
+      "frequency": 600000,
+      "dateFormat": "yyyy-MM-dd-HH-mm",
+      "removeOtherLogFiles": true
+    }
+  },
+  "categories": {
+    "ng-SRVR": { "level": "debug", "enabled": true },
+    "ng-WRKR": { "level": "debug", "enabled": true },
+    "ng-NTFS": { "level": "debug", "enabled": true },
+    "ng-ABCH": { "level": "debug", "enabled": true },
+    "ng-SMSH": { "level": "debug", "enabled": true },
+    "ng-STDH": { "level": "debug", "enabled": true },
+    "ng-ASTH": { "level": "debug", "enabled": true },
+    "ng-FLDR": { "level": "debug", "enabled": true },
+    "ng-GC": { "level": "debug", "enabled": true },
+    "ng-ANA": { "level": "debug", "enabled": true }
+  }
+}
